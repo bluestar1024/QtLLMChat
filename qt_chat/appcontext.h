@@ -3,6 +3,8 @@
 #define APPCONTEXT_H
 
 #pragma once
+#include <functional>
+
 #include <QtCore/QString>
 #include <QtCore/QPoint>
 #include <QtCore/QRect>
@@ -29,6 +31,17 @@ public:
     // 代码主题文件（可读写，CodeEditor 切换主题时写入）
     const QString &codeThemeFilePath() const;
     void setCodeThemeFilePath(const QString &path);
+
+    // 消息渲染等待深度：MessageWidget::setText/buildAiUi 在同步等待子控件渲染
+    // （嵌套 QEventLoop::exec）期间 +1，退出后 -1。主窗口据此延迟启动系统原生
+    // 移动/缩放模态循环：嵌套 exec 在模态循环之上时 quit() 无法使其返回，
+    // 会造成流式输出卡顿（见 MainWindow::nativeEvent 的 WM_NCLBUTTONDOWN）
+    int renderWaitDepth() const;
+    void pushRenderWait();
+    void popRenderWait();
+    // 渲染等待深度由 1 归零时的通知（主线程）：主窗口据此在“不再位于嵌套 exec
+    // 之上”的第一时间重放被推迟的系统模态循环
+    void setRenderWaitIdleCallback(std::function<void()> callback);
 
     // 应用字体族名：首次调用时注册字体文件并缓存结果，之后直接复用；
     // 字体不可用时返回空串（调用方应跳过 setFont）。控件在会话切换/窗口重建中
@@ -101,6 +114,10 @@ private:
     // 字体不可用时 fontFamily_ 保持空串，避免反复重试注册）
     QString fontFamily_;
     bool fontFamilyLoaded_;
+
+    // 渲染等待深度（见 renderWaitDepth）：仅主线程访问
+    int renderWaitDepth_ = 0;
+    std::function<void()> renderWaitIdleCallback_;
 
     int windowFontPointSize_;
     int windowFontPixelSize_;

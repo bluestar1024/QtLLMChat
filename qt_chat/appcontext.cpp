@@ -182,6 +182,29 @@ void AppContext::setCodeThemeFilePath(const QString &path)
     codeThemeFilePath_ = path;
 }
 
+int AppContext::renderWaitDepth() const
+{
+    return renderWaitDepth_;
+}
+
+void AppContext::pushRenderWait()
+{
+    ++renderWaitDepth_;
+}
+
+void AppContext::popRenderWait()
+{
+    if (renderWaitDepth_ > 0)
+        --renderWaitDepth_;
+    if (renderWaitDepth_ == 0 && renderWaitIdleCallback_)
+        renderWaitIdleCallback_();
+}
+
+void AppContext::setRenderWaitIdleCallback(std::function<void()> callback)
+{
+    renderWaitIdleCallback_ = callback;
+}
+
 int AppContext::windowFontPointSize() const
 {
     return windowFontPointSize_;

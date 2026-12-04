@@ -36,9 +36,6 @@ MainWindow::MainWindow(QWidget *parent)
       message(""),
       isShowFirst(true),
       isProcessing(false),
-      isRegenerating(false),
-      isRegeneratePending(false),
-      isRegenerateScheduled(false),
       isBuildingChatRecord(false),
       isChatRecordBuildAbandoned(false),
       isSwitchingChatRecord(false),
@@ -49,21 +46,13 @@ MainWindow::MainWindow(QWidget *parent)
       isSending(false),
       isThreadFinished(false),
       isContinueShow(true),
-      dragStartWidth(-1),
-      dragStartHeight(-1),
       baseWindowSize(QSize(-1, -1)),
       baseWindowDpi(0),
       baseChatInputHeight(-1),
       isSizeMoveDrag(false),
-      dragRegenerateDone(false),
-      pendingRegenerateAfterResize(false),
       isDpiDragPending(false),
       pendingDragDpi(0),
       dpiDragHandled(false),
-      dpiChainScheduleRegenerate(true),
-      isMinimizedState(false),
-      lastRegenerateWidth(-1),
-      lastRegenerateHeight(-1),
       isDpiChanged(false),
       avoidRepeatSelfFun(false)
 {
@@ -141,8 +130,7 @@ MainWindow::MainWindow(QWidget *parent)
     // 输入框顶部胶囊拖动改高：分隔条交互已禁用，高度调节改由胶囊接管
     connect(chatInput, &TextEditFull::resizeGripPressed, this,
             &MainWindow::chatInputResizeGripPressed);
-    connect(chatInput, &TextEditFull::resizeGripMoved, this,
-            &MainWindow::chatInputResizeGripMoved);
+    connect(chatInput, &TextEditFull::resizeGripMoved, this, &MainWindow::chatInputResizeGripMoved);
     connect(chatInput, &TextEditFull::resizeGripReleased, this,
             &MainWindow::chatInputResizeGripReleased);
     chatInputWidget = new Widget();
@@ -165,9 +153,8 @@ MainWindow::MainWindow(QWidget *parent)
     splitter->setHandleWidth(0);
     // 用户拖动分隔条改变 chatInput 高度时回写高度基准（折算回 144 DPI）：
     // 只在用户主动调高时更新，跨屏与窗口缩放时的临时布局不会污染基准
-    connect(splitter, &QSplitter::splitterMoved, this, [this]() {
-        writeBackChatInputHeightBase();
-    });
+    connect(splitter, &QSplitter::splitterMoved, this,
+            [this]() { writeBackChatInputHeightBase(); });
     contentWidget = new Widget();
     contentWidget->resize(1200, 760);
     contentWidget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
@@ -212,12 +199,30 @@ MainWindow::MainWindow(QWidget *parent)
     updateFloatingLabelPosition(DpiUtil::kBaseDpi);
 
     messageWidgetList.clear();
+    // 非拖拽宽度变化与 DPI 过渡的立即刷新：0ms 单次触发，同一事件循环内
+    // 的多次请求合并为一次执行
+    messageImmediateRefreshTimer.setSingleShot(true);
+    messageImmediateRefreshTimer.setInterval(0);
+    connect(&messageImmediateRefreshTimer, &QTimer::timeout, this,
+            &MainWindow::refreshMessageWidgetsImmediate);
     // 拖拽中的消息宽度轻量刷新节流（见 scheduleMessageWidthRefresh）：
     // 单次触发 + 80ms 间隔，一次拖拽中连续的 resize 只做一次刷新
     messageWidthRefreshTimer.setSingleShot(true);
     messageWidthRefreshTimer.setInterval(80);
     connect(&messageWidthRefreshTimer, &QTimer::timeout, this,
-            &MainWindow::refreshMessageWidthDuringDrag);
+            &MainWindow::refreshMessageWidgetsDuringDrag);
+    // 被暂缓的界面移动/拉伸：轮询到 MessageWidget 渲染等待结束后在顶层重放
+    // WM_NCLBUTTONDOWN（见 replayNativeResize）；10ms 粒度既及时又不产生可感知开销
+    nativeResizeReplayTimer.setInterval(10);
+    connect(&nativeResizeReplayTimer, &QTimer::timeout, this, &MainWindow::replayNativeResize);
+    // 渲染等待归零的第一时间（不再位于嵌套 exec 之上）排队重放被推迟的系统
+    // 模态循环：用 singleShot(0) 而非直接调用，先让当前 recvMessage 把下一条
+    // 文本的渲染回调入队，重放在事件循环顶层执行后，后续流式渲染在模态循环
+    // 内继续（已验证其 exec 可正常返回）
+    appContext->setRenderWaitIdleCallback([this]() {
+        if (pendingNativeResize)
+            QTimer::singleShot(0, this, &MainWindow::replayNativeResize);
+    });
     lastScreen = curScreen = screen();
     // 构造期尺寸全部属于 144 DPI 基准（见构造函数开头说明）：curDpi 同样以基准
     // 初始化。窗口首次显示时若实际所在屏 DPI 不同，showEvent 会以 lastDpi=144
@@ -246,8 +251,7 @@ MainWindow::MainWindow(QWidget *parent)
     // 屏对象由 Qt 随显示拓扑变化动态创建/销毁：缓存列表与 DPI 信号连接需在
     // 拓扑变化时重建（详见 refreshScreenList）
     refreshScreenList();
-    if (QGuiApplication *guiApp =
-                qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+    if (QGuiApplication *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
         connect(guiApp, &QGuiApplication::screenAdded, this,
                 [this](QScreen *) { refreshScreenList(); });
         connect(guiApp, &QGuiApplication::screenRemoved, this,
@@ -287,6 +291,9 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    // 渲染等待空闲回调捕获了 this：窗口销毁前注销，避免 AppContext 后续调用悬空
+    if (appContext)
+        appContext->setRenderWaitIdleCallback(nullptr);
     delete chatRecordStore;
     chatRecordStore = nullptr;
 }
@@ -621,12 +628,7 @@ void MainWindow::changeEvent(QEvent *event)
 
         if ((oldState & Qt::WindowMinimized) && !(newState & Qt::WindowMinimized)) {
             qDebug() << "从最小化恢复";
-            // 兜底清除最小化标记：正常路径下 WM_SIZE(SIZE_RESTORED) 已消费该标记
-            isMinimizedState = false;
             QTimer::singleShot(10, this, [this]() { applyDWMShadow(); });
-        } else if (!(oldState & Qt::WindowMinimized) && (newState & Qt::WindowMinimized)) {
-            // 兜底记录最小化状态：恢复时的 WM_SIZE 据此跳过重建
-            isMinimizedState = true;
         }
         // if ((newState & Qt::WindowMaximized) && !(oldState & Qt::WindowMaximized)) {
         if (!(oldState & Qt::WindowMaximized) && (newState & Qt::WindowMaximized)) {
@@ -658,6 +660,77 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
     HWND hwnd = msg->hwnd;
 
     switch (msg->message) {
+    case WM_NCLBUTTONDOWN: {
+        // 补发路径自己发出的按下：直接交给 DefWindowProc 启动真正的系统模态循环
+        if (isReplayingNativePress)
+            break;
+        // 流式渲染等待期间（MessageWidget::setText/buildAiUi 的嵌套 QEventLoop 正在
+        // 泵事件），若此时交给 DefWindowProc 处理，Windows 会启动原生移动/缩放模态
+        // 循环，且该循环压在嵌套 exec 之上：渲染条件满足后 quit() 只置退出标志，
+        // exec 在松开鼠标前无法返回，Qt 事件派发停摆，流式队列卡住（表现为文本
+        // 追加暂停，松手后才恢复）。
+        // 这里先抑制本次按下，由 nativeResizeReplayTimer 轮询：渲染等待全部结束
+        // 且左键仍按下时，按原命中码重放 WM_NCLBUTTONDOWN 启动真正的系统模态循环，
+        // Aero Snap 等原生拖拽效果保持不变；用户已松手则放弃（当作普通点击）
+        if (appContext->renderWaitDepth() > 0) {
+            POINT pt;
+            GetCursorPos(&pt);
+            const qint64 now = qint64(GetTickCount64());
+            pendingPressIsDouble = false;
+            if (lastDeferredClickTick != 0
+                && now - lastDeferredClickTick <= qint64(GetDoubleClickTime())
+                && qAbs(pt.x - lastDeferredClickPos.x()) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2
+                && qAbs(pt.y - lastDeferredClickPos.y()) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2) {
+                pendingPressIsDouble = true;
+                lastDeferredClickTick = 0;
+            }
+            pendingNativeResize = true;
+            pendingNativeResizeHit = int(msg->wParam);
+            nativeResizeReplayTimer.start();
+            qDebug() << "WM_NCLBUTTONDOWN deferred, renderWaitDepth"
+                     << appContext->renderWaitDepth() << "hit" << pendingNativeResizeHit
+                     << "isDouble" << pendingPressIsDouble;
+            *result = 0;
+            return true;
+        }
+        break;
+    }
+
+    case WM_NCLBUTTONUP: {
+        // 与上一分支配对：按下被暂缓且尚未重放时，说明用户已松开。
+        // 双击第二击：系统因首击被吞而不再生成 WM_NCLBUTTONDBLCLK，这里直接补发
+        // 该消息恢复双击标题栏最大化/还原；DefWindowProc 对它的处理是同步的、
+        // 不会启动模态循环，因此不会阻塞渲染等待。
+        // 单击：标题栏/边缘单击本身无效果，直接丢弃并记为双击配对的首击。
+        if (pendingNativeResize) {
+            const int hit = pendingNativeResizeHit;
+            const bool isDouble = pendingPressIsDouble;
+            POINT pt;
+            GetCursorPos(&pt);
+            cancelPendingNativeResize();
+            const LPARAM lp = MAKELPARAM(pt.x, pt.y);
+            if (isDouble) {
+                isReplayingNativePress = true;
+                SendMessage(hwnd, WM_NCLBUTTONDBLCLK, WPARAM(hit), lp);
+                isReplayingNativePress = false;
+                qDebug() << "deferred double click replayed, hit" << hit << "pos" << pt.x << pt.y;
+            } else if (hit == HTCAPTION) {
+                lastDeferredClickTick = qint64(GetTickCount64());
+                lastDeferredClickPos = QPoint(pt.x, pt.y);
+            }
+            *result = 0;
+            return true;
+        }
+        break;
+    }
+
+    // 系统识别出的双击（首击未被吞掉时）：无需干预，交给 DefWindowProc，
+    // 仅清理可能残留的单击配对状态
+    case WM_NCLBUTTONDBLCLK: {
+        lastDeferredClickTick = 0;
+        break;
+    }
+
     case WM_NCCALCSIZE: {
         // 窗口尺寸/位置变化都会经过这里：顺带检查样式，缺失时延迟补齐
         // （不在 NcCalcSize 处理中同步重写样式，避免重入）
@@ -673,8 +746,7 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
         if (IsZoomed(hwnd) && msg->wParam) {
             NCCALCSIZE_PARAMS *params = reinterpret_cast<NCCALCSIZE_PARAMS *>(msg->lParam);
             MONITORINFO mi = { sizeof(mi) };
-            if (params
-                    && GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+            if (params && GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
                 // rgrc[0] 为建议的窗口/客户区矩形（屏幕坐标）：与工作区取交集
                 RECT &r = params->rgrc[0];
                 r.left = qMax(r.left, mi.rcWork.left);
@@ -819,58 +891,11 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
         // 尺寸变化（拉伸/最大化/Snap/程序化 resize 等）时顺带检查样式：
         // 缺失时延迟补齐（拖拽期间样式必然完好，此处仅只读检查）
         scheduleFrameStyleEnsure();
-        // 最小化：窗口会被移到屏幕外并缩成图标尺寸，该尺寸不代表恢复后的界面尺寸。
-        // 仅记录状态供恢复时识别，避免最小化/恢复被当成窗口尺寸变化而触发重建
-        if (msg->wParam == SIZE_MINIMIZED) {
-            isMinimizedState = true;
-            break;
-        }
-        if (msg->wParam == SIZE_RESTORED || msg->wParam == SIZE_MAXIMIZED) {
+        // 最小化时窗口被移到屏幕外并缩成图标尺寸，SIZE_MINIMIZED 不是
+        // SIZE_RESTORED/SIZE_MAXIMIZED，不做任何处理；恢复后的 Qt resizeEvent
+        // 按宽度判断是否需要消息部件的轻量刷新（宽度未变则跳过）
+        if (msg->wParam == SIZE_RESTORED || msg->wParam == SIZE_MAXIMIZED)
             QTimer::singleShot(10, this, &MainWindow::applyDWMShadow);
-
-            RECT rect;
-            GetWindowRect(hwnd, &rect);
-            int w = rect.right - rect.left;
-            int h = rect.bottom - rect.top;
-
-            // 从最小化恢复：窗口恢复到最小化前的尺寸（lastRegenerateWidth 即该尺寸），
-            // 直接按最小化前的界面继续显示，不重建 MessageWidget。
-            // 最小化前若为最大化，恢复时后续还会收到 SIZE_MAXIMIZED，仍走下方宽度比较
-            if (isMinimizedState && msg->wParam == SIZE_RESTORED) {
-                isMinimizedState = false;
-                lastRegenerateHeight = h;
-                qDebug() << "WM_SIZE restore from minimized, skip regenerate" << w << h;
-                break;
-            }
-            isMinimizedState = false;
-
-            // 首次显示阶段（showEvent 之前）的 WM_SIZE：只记录初始尺寸作为重建基准。
-            // 否则 lastRegenerateWidth 始终为初值，此后任何一次 WM_SIZE（如从任务栏
-            // 恢复窗口、DWM 触发的尺寸通知）都会被误判为宽度变化并重建 MessageWidget
-            if (isShowFirst) {
-                lastRegenerateWidth = w;
-                lastRegenerateHeight = h;
-                break;
-            }
-
-            // 双击标题栏/单击最大化按钮等非拖拽方式的最大化/还原：
-            // 不经过 WM_ENTERSIZEMOVE/WM_EXITSIZEMOVE，只能在这里触发重建；
-            // 与上次重建尺寸相同（如 Snap 后延迟到达的 WM_SIZE）则跳过
-            if (!isSizeMoveDrag) {
-                // 仅宽度变化才重建：MessageWidget 的宽度只取决于窗口宽度，
-                // 只改变高度（上下拉伸）不影响文本换行，重建只带来无谓开销与闪烁
-                if (w != lastRegenerateWidth) {
-                    lastRegenerateWidth = w;
-                    lastRegenerateHeight = h;
-                    qDebug() << "WM_SIZE isRegenerate" << w << h;
-                    // 延迟到 Qt resizeEvent 执行后再重建，保证 chatShow 宽度已更新
-                    scheduleMessageWidgetRegenerate();
-                } else {
-                    lastRegenerateHeight = h;
-                    qDebug() << "WM_SIZE skip regenerate, width unchanged" << w << h;
-                }
-            }
-        }
         break;
     }
 
@@ -879,7 +904,6 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
         // 区分“仅移动”与“调整大小”（仅移动不应触发聊天记录重建）；同时记录
         // DPI 物理尺寸基准（详见 baseWindowSize）
         isSizeMoveDrag = true;
-        dragRegenerateDone = false;
         isDpiDragPending = false;
         pendingDragDpi = 0;
         dpiDragHandled = false;
@@ -894,30 +918,25 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
         // 用户真正拉伸的结果由 WM_EXITSIZEMOVE 采用
         const QSize expectWindowSize = dpiScaledSize(curDpi);
         if (!expectWindowSize.isValid() || !(baseWindowDpi > 0)
-                || (qAbs(width() - expectWindowSize.width()) <= 2
-                    && qAbs(height() - expectWindowSize.height()) <= 2)) {
+            || (qAbs(width() - expectWindowSize.width()) <= 2
+                && qAbs(height() - expectWindowSize.height()) <= 2)) {
             baseWindowSize = size();
             baseWindowDpi = curDpi;
         }
         // 拖拽开始前顺带检查样式（缺失时延迟补齐，恢复后续边缘拉伸能力）
         scheduleFrameStyleEnsure();
-        RECT rect;
-        GetWindowRect(hwnd, &rect);
-        dragStartWidth = rect.right - rect.left;
-        dragStartHeight = rect.bottom - rect.top;
         break;
     }
 
     case WM_MOVING: {
-        // 跨 DPI 屏拖动检测（须在 dragRegenerateDone 提前 break 之前执行）：
+        // 跨 DPI 屏拖动检测：
         // 用拖动目标矩形中心所在屏的 DPI 判断本次拖动是否跨 DPI 屏。系统在
         // 拖动中按 DPI 缩放窗口（WM_DPICHANGED）并触发 resizeEvent，resizeEvent
         // 据此提前执行完整 DPI 缩放链；若等释放（WM_EXITSIZEMOVE）再缩放，
         // 普通布局与 DPI 链会先后各缩放一次子部件，物理尺寸变化过大（Bug）
         {
             RECT *mrc = reinterpret_cast<RECT *>(msg->lParam);
-            const POINT center = { (mrc->left + mrc->right) / 2,
-                                   (mrc->top + mrc->bottom) / 2 };
+            const POINT center = { (mrc->left + mrc->right) / 2, (mrc->top + mrc->bottom) / 2 };
             const HMONITOR mon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi = { sizeof(mi) };
             int targetDpi = 0;
@@ -960,20 +979,6 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
                 isDpiDragPending = false;
             }
         }
-        // 拖动标题栏移动/拖动还原过程中：lParam 为拖动目标矩形。
-        // 目标宽度发生变化（最大化/半屏还原、Aero Snap、左右拉伸）时仅标记待重建，
-        // 不在这里直接重建：系统拖拽模态循环中执行耗时重建会阻塞拖拽造成卡顿，
-        // 且 Snap 时 Qt resizeEvent 尚未执行（chatShow 宽度未同步），重建会读旧宽度；
-        // 高度变化不影响 MessageWidget 宽度，不触发重建
-        if (dragRegenerateDone)
-            break;
-        RECT *rc = reinterpret_cast<RECT *>(msg->lParam);
-        int w = rc->right - rc->left;
-        if (w != dragStartWidth) {
-            dragRegenerateDone = true;
-            pendingRegenerateAfterResize = true;
-            qDebug() << "WM_MOVING width changed, pending regenerate" << w;
-        }
         break;
     }
 
@@ -990,18 +995,20 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
         // 拖拽结束：顺带检查样式（缺失时延迟补齐）
         scheduleFrameStyleEnsure();
 
-        // 标题栏拖动走 Windows 原生模态循环（WM_NCHITTEST 返回 HTCAPTION）：
-        // 释放时 WM_LBUTTONUP 被模态循环消费，Qt 不派发 mouseReleaseEvent，
-        // 其 screenChanged 分支不会执行；跨屏拖动结束的 DPI 缩放链必须在这里
-        // 触发（mouseReleaseEvent 分支作为非模态拖动路径的补充保留）。
+        // 非流式期间的标题栏拖动走 Windows 原生模态循环（WM_NCHITTEST 返回
+        // HTCAPTION）：释放时 WM_LBUTTONUP 被模态循环消费，Qt 不派发
+        // mouseReleaseEvent，其 screenChanged 分支不会执行；跨屏拖动结束的
+        // DPI 缩放链必须在这里触发（mouseReleaseEvent 分支作为非模态拖动路径的
+        // 补充保留）。流式期间的手动拖动（FrameDragRedirector）在释放时也会
+        // 投递本消息，复用同一套收尾与 DPI 校正。
         // 判断条件除了 moveEvent 设置的 screenChanged 标志，还要比较当前屏幕
         // DPI 与 curDpi：Qt 平台层对 DPI 变化型跨屏移动会推迟屏幕切换（移动
         // 阶段 moveEvent 拿到的还是旧屏），屏幕在 WM_DPICHANGED 处理时才切换，
         // 而切换本身不触发新的 moveEvent，标志可能一直是 false——仅靠标志判断
-        // 会漏掉跨 DPI 屏拖动，缩放链（字号重算 + 部件按比例缩放 + 消息重建）
-        // 不执行，CodeEditor/WebEngineView 字号停留在旧屏像素值（Bug 2）。
+        // 会漏掉跨 DPI 屏拖动，缩放链（字号重算 + 部件按比例缩放 + 消息部件
+        // 轻量刷新）不执行，CodeEditor/WebEngineView 字号停留在旧屏像素值。
         // applyScreenDpiChange 内部 newDpi==curDpi 时提前返回，同 DPI 屏间
-        // 拖动不会产生多余重建
+        // 拖动不会产生多余刷新
         const QScreen *releaseScreen = screen();
         const int releaseDpi = releaseScreen ? qRound(releaseScreen->logicalDotsPerInch()) : 0;
         if (dpiDragHandled) {
@@ -1029,11 +1036,10 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
         // 半屏尺寸由 isSnappedToScreenEdge 识别（含“系统先给尺寸、位置稍后到位”
         // 的中间帧），不会被这里覆盖
         if (dpiDragHandled && !userResizeDuringDrag && !isWindowMaximized()
-                && !isSnappedToScreenEdge()) {
+            && !isSnappedToScreenEdge()) {
             const QSize expect = dpiScaledSize(curDpi);
             if (expect.isValid()
-                    && (qAbs(width() - expect.width()) > 2
-                        || qAbs(height() - expect.height()) > 2)) {
+                && (qAbs(width() - expect.width()) > 2 || qAbs(height() - expect.height()) > 2)) {
                 qDebug() << "WM_EXITSIZEMOVE correct size by dpi base" << expect << "from"
                          << size();
                 // 不置 avoidRepeatSelfFun：校正后的 resizeEvent 要重排 mainWidget
@@ -1042,45 +1048,12 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
             }
         }
 
-        RECT rect;
-        GetWindowRect(hwnd, &rect);
-        int w = rect.right - rect.left;
-        int h = rect.bottom - rect.top;
-        if (pendingRegenerateAfterResize) {
-            pendingRegenerateAfterResize = false;
-            // 只比较宽度：仅高度变化的拉伸不需要重建 MessageWidget
-            if (w != dragStartWidth) {
-                // 拖拽结束、事件循环恢复后执行：此时 Qt resizeEvent 已同步新宽度，
-                // 重建宽度正确且不阻塞拖拽过程（重建不在模态循环中执行）
-                lastRegenerateWidth = w;
-                lastRegenerateHeight = h;
-                qDebug() << "WM_EXITSIZEMOVE regenerate pending" << w << h;
-                scheduleMessageWidgetRegenerate();
-            } else {
-                lastRegenerateHeight = h;
-                qDebug() << "WM_EXITSIZEMOVE pending canceled, width back to start" << w << h;
-            }
-        } else if (dragRegenerateDone) {
-            // 拖动过程中已标记过；若最终宽度与重建时不同（继续拉伸）则补一次
-            if (w != lastRegenerateWidth) {
-                lastRegenerateWidth = w;
-                lastRegenerateHeight = h;
-                qDebug() << "WM_EXITSIZEMOVE width still changed, regenerate" << w << h;
-                scheduleMessageWidgetRegenerate();
-            } else {
-                lastRegenerateHeight = h;
-                qDebug() << "WM_EXITSIZEMOVE already regenerated, skip" << w << h;
-            }
-        } else if (w != dragStartWidth) {
-            // 拖动中未触发（如 Snap 宽度变化发生在最后时刻）：现在重建
-            lastRegenerateWidth = w;
-            lastRegenerateHeight = h;
-            qDebug() << "WM_EXITSIZEMOVE width changed, regenerate" << w << h;
-            scheduleMessageWidgetRegenerate();
-        } else {
-            lastRegenerateHeight = h;
-            qDebug() << "WM_EXITSIZEMOVE move or height only, skip regenerate" << w << h;
-        }
+        // 释放后按最终宽度补一次轻量刷新：拖拽期间 80ms 合并的刷新可能早于
+        // 最后几帧宽度变化执行（如 Snap 在释放前一刻才应用最终矩形），这里以
+        // 当前宽度再刷新一次；宽度未变（仅移动/上下拉伸）则由刷新内部跳过。
+        // 跨屏 DPI 分支已在上方 applyScreenDpiChange 的链尾调度过 DPI 对刷新，
+        // 本次请求与其合并（0ms 定时器只触发一次）
+        scheduleMessageImmediateRefresh();
         // 用户在拖拽中拉伸了窗口（当前尺寸与基准的 DPI 换算结果不符）：
         // 以当前尺寸为新基准，否则下次跨屏会跳回旧尺寸。
         // 贴边 Snap 的尺寸由系统布局给出，不代表用户设定的窗口尺寸：
@@ -1092,7 +1065,6 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
                 baseWindowDpi = curDpi;
             }
         }
-        dragRegenerateDone = false;
         break;
     }
 
@@ -1105,6 +1077,48 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
     }
 #endif
     return QMainWindow::nativeEvent(eventType, message, result);
+}
+
+void MainWindow::replayNativeResize()
+{
+    if (!pendingNativeResize) {
+        nativeResizeReplayTimer.stop();
+        return;
+    }
+    // 用户已松开左键：放弃重放（未形成拖拽，按普通点击处理）
+    if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
+        qDebug() << "replayNativeResize canceled, button released";
+        cancelPendingNativeResize();
+        return;
+    }
+    // 仍有渲染等待（setText/buildAiUi 的嵌套 exec 正在泵事件）：继续等待，
+    // 直到其结束再启动系统模态循环
+    if (appContext->renderWaitDepth() > 0)
+        return;
+
+    // 渲染等待已全部结束且左键仍按下：按原命中码在当前光标位置重放非客户区
+    // 按下，由 DefWindowProc 启动真正的系统移动/缩放模态循环（含 Aero Snap）
+    pendingNativeResize = false;
+    nativeResizeReplayTimer.stop();
+    const int hit = pendingNativeResizeHit;
+    pendingNativeResizeHit = 0;
+    pendingPressIsDouble = false;
+    POINT pt;
+    GetCursorPos(&pt);
+    qDebug() << "replayNativeResize hit" << hit << "pos" << pt.x << pt.y;
+    ReleaseCapture();
+    isReplayingNativePress = true;
+    SendMessage(reinterpret_cast<HWND>(winId()), WM_NCLBUTTONDOWN, WPARAM(hit),
+                MAKELPARAM(pt.x, pt.y));
+    isReplayingNativePress = false;
+}
+
+void MainWindow::cancelPendingNativeResize()
+{
+    pendingNativeResize = false;
+    pendingNativeResizeHit = 0;
+    pendingPressIsDouble = false;
+    nativeResizeReplayTimer.stop();
 }
 
 // void MainWindow::mousePressEvent(QMouseEvent *event)
@@ -1645,11 +1659,11 @@ void MainWindow::applyChatInputHeightForDpi()
     // 按 144 基准换算（见 applyLayoutDpiScale），这里取当前值相加才能得到
     // chatInputWidget 的目标高度
     const QMargins inputMargins = chatInputVLayout->contentsMargins();
-    const int paneHeight = DpiUtil::scalePx(baseChatInputHeight, curDpi)
-            + inputMargins.top() + inputMargins.bottom();
+    const int paneHeight = DpiUtil::scalePx(baseChatInputHeight, curDpi) + inputMargins.top()
+            + inputMargins.bottom();
     splitter->setSizes({ qMax(1, splitter->height() - paneHeight), paneHeight });
     qDebug().nospace().noquote() << "chatInput 高度=" << paneHeight << " dpi=" << curDpi
-                                << " splitter=" << splitter->sizes();
+                                 << " splitter=" << splitter->sizes();
     // pane 高度重设会改变 chatShowWidget 的高度，两个浮动提示标签的纵向位置以它为
     // 基准相减，必须在这里重算：resizeEvent 里那一次可能比 pane 高度先算（布局在
     // 窗口 resize 时还没激活、chatShowWidget 仍是旧高度），标签会停在错位的位置
@@ -1710,13 +1724,11 @@ void MainWindow::updateFloatingLabelPosition(qreal dpi)
     // 换算）；横向居中随窗口宽度自动跟随，两个标签宽度由字体度量得出、同样跨
     // DPI 换算，所以居中后的物理位置在任一 DPI 屏上一致
     const int gap = DpiUtil::scalePx(kBaseFloatingLabelGap, dpi, 0);
-    const int y = titleWidget->height() + chatFun->height()
-            + chatShowWidget->height() + gap;
+    const int y = titleWidget->height() + chatFun->height() + chatShowWidget->height() + gap;
     emptyTextLabel->move((width() - emptyTextLabel->width()) / 2, y);
     textCopyLabel->move((width() - textCopyLabel->width()) / 2, y);
     qDebug().nospace().noquote() << "浮动提示标签位置 dpi=" << qRound(dpi) << " gap=" << gap
-                                 << " y=" << y
-                                 << " emptyTextLabel=" << emptyTextLabel->geometry()
+                                 << " y=" << y << " emptyTextLabel=" << emptyTextLabel->geometry()
                                  << " textCopyLabel=" << textCopyLabel->geometry();
 }
 
@@ -1740,17 +1752,15 @@ void MainWindow::scheduleDpiSettleCheck()
     });
 }
 
-void MainWindow::applyScreenDpiChange(int newDpi, bool scheduleRegenerate)
+void MainWindow::applyScreenDpiChange(int newDpi)
 {
     qDebug() << "applyScreenDpiChange newDpi" << newDpi << "curDpi" << curDpi;
     if (newDpi == curDpi)
         return;
     lastDpi = curDpi;
     curDpi = newDpi;
-    // 重建调度决策透传给 resizeEvent 的 isDpiChanged 链尾（见 dpiChainScheduleRegenerate）
-    dpiChainScheduleRegenerate = scheduleRegenerate;
-    // 像素字号按新屏 DPI 从磅值重算：全部像素字号控件重设字体后、WebEngineView
-    // 页面与 CodeEditor 重建后统一生效；磅值字号控件（QToolTip 等）另行处理
+    // 像素字号按新屏 DPI 从磅值重算：全部像素字号控件重设字体后，WebEngineView
+    // 页面与 CodeEditor 的轻量刷新统一生效；磅值字号控件（QToolTip 等）另行处理
     appContext->setWindowFontPixelSize(
             std::ceil(appContext->windowFontPointSize() * (curDpi / 72.0)));
     appContext->setTitleFontPixelSize(
@@ -1772,7 +1782,8 @@ void MainWindow::applyScreenDpiChange(int newDpi, bool scheduleRegenerate)
             setMinimumSize(DpiUtil::scaleSize(minBase, curDpi));
     }
     // 触发 resizeEvent 的 isDpiChanged 缩放链：按比例缩放窗口最小尺寸、主部件
-    // 几何与各部件 updateSize，最后重建消息部件。窗口能按目标尺寸 resize 时由
+    // 几何与各部件 updateSize，最后对消息部件按 (lastDpi → curDpi) 做一次轻量
+    // 刷新（不改动控件、不重载 WebEngine 页面）。窗口能按目标尺寸 resize 时由
     // 真实 resize 事件驱动；最大化或目标尺寸与当前相同（比例四舍五入后相等）时
     // 手动驱动一次缩放链，保证字体仍然更新
     const QSize target = dpiScaledSize(curDpi);
@@ -1827,15 +1838,14 @@ void MainWindow::resizeEvent(QResizeEvent *event)
                 // 目标窗口尺寸由 dpiScaledSize 按物理尺寸基准换算（不依赖拖拽前的
                 // 临时尺寸快照：来回跨屏多次时快照属于另一个 DPI，乘以比例会被
                 // 最小尺寸限制卡住，窗口与部件比例失常）
-                // 重建不在拖动模态循环中执行（耗时重建会阻塞拖拽）：只标记
-                // 待重建，由 WM_EXITSIZEMOVE 的 pending 分支在释放后调度
-                applyScreenDpiChange(targetDpi, false);
+                // 轻量刷新不在缩放链尾重复调度（拖动中会与 WM_EXITSIZEMOVE 的
+                // singleShot(0) 入口合并），这里直接按新 DPI 刷新一次消息部件
+                applyScreenDpiChange(targetDpi);
                 isDpiDragPending = false;
-                pendingRegenerateAfterResize = true;
                 dpiDragHandled = true;
-                // 释放鼠标后才会重建消息部件（重建耗时，不能在拖拽模态循环中做），
+                // 释放鼠标后统一走轻量刷新入口（单次触发，不阻塞拖拽），
                 // 但未释放前也要让 MessageWidget 的字体与尺寸符合新屏比例：
-                // 这里按新 DPI 做一次不重建的轻量刷新
+                // 这里按新 DPI 做一次刷新
                 messageWidgetUpdateSize(curDpi, lastDpi);
             } else if (!isShowFirst) {
                 // 非拖拽的跨屏：系统 WM_DPICHANGED 直接改窗口尺寸（显示缩放变更的
@@ -1845,7 +1855,7 @@ void MainWindow::resizeEvent(QResizeEvent *event)
                 // 这里与拖拽路径一样先执行完整 DPI 缩放链，不在模态循环中，
                 // 可直接调度消息重建
                 qDebug() << "resizeEvent dpi change intercepted, applyScreenDpiChange" << targetDpi;
-                applyScreenDpiChange(targetDpi, true);
+                applyScreenDpiChange(targetDpi);
                 isDpiDragPending = false;
             }
             if (isSizeMoveDrag || !isShowFirst)
@@ -1865,7 +1875,7 @@ void MainWindow::resizeEvent(QResizeEvent *event)
     if (!isSizeMoveDrag && !isWindowMaximized() && !isSnappedToScreenEdge()) {
         const QSize expect = dpiScaledSize(curDpi);
         if (expect.width() > 0
-                && (qAbs(width() - expect.width()) > 2 || qAbs(height() - expect.height()) > 2))
+            && (qAbs(width() - expect.width()) > 2 || qAbs(height() - expect.height()) > 2))
             captureBase = false;
     }
     // qDebug() << "resizeEvent isScreenMax" << isScreenMax;
@@ -1944,8 +1954,8 @@ void MainWindow::resizeEvent(QResizeEvent *event)
         else
             chatFun->setSize();
         chatShow->resize(contentWidth - chatShowVLayout->contentsMargins().left()
-                                - chatShowVLayout->contentsMargins().right(),
-                        chatShow->height());
+                                 - chatShowVLayout->contentsMargins().right(),
+                         chatShow->height());
         chatShowWidget->resize(contentWidth, chatShowWidget->height());
         chatInput->resize(contentWidth - chatInputVLayout->contentsMargins().left()
                                   - chatInputVLayout->contentsMargins().right(),
@@ -1982,13 +1992,16 @@ void MainWindow::resizeEvent(QResizeEvent *event)
         settingWidget->setSize();
     }
     updateFloatingLabelPosition(curDpi);
-    // 同 DPI 的横向拉伸（拖拽中未释放鼠标）不经过任何消息部件宽度刷新路径：
-    // MessageWidget 的最大宽度只取决于窗口宽度，不刷新则气泡宽度停留在拖拽前的
-    // 窗口宽度，直到释放鼠标后的完整重建才恢复。
-    // 这里按节流做一次不重建的轻量刷新（只重设最大宽度与子控件宽度/字号，
-    // 不重载 WebEngine 页面），使气泡宽度在拖拽中即随窗口同步变化
-    if (isSizeMoveDrag && !isDpiChanged)
-        scheduleMessageWidthRefresh();
+    // 消息部件的轻量化刷新（只重设最大宽度与子控件宽度/字号，不重建控件、
+    // 不重载 WebEngine 页面），使气泡宽度随窗口同步变化：
+    // - 拖拽中 resize 非常频繁：80ms 合并后执行一次，不阻塞拖拽
+    // - 非拖拽（最大化/恢复/Snap/程序化 resize）：立即（0ms 合并）刷新
+    if (!isDpiChanged) {
+        if (isSizeMoveDrag)
+            scheduleMessageWidthRefresh();
+        else
+            scheduleMessageImmediateRefresh();
+    }
     if (isDpiChanged) {
         isDpiChanged = false;
         const QSize dpiTarget = dpiScaledSize(curDpi);
@@ -1997,11 +2010,10 @@ void MainWindow::resizeEvent(QResizeEvent *event)
             avoidRepeatSelfFun = true;
             resize(dpiTarget.width(), dpiTarget.height());
         }
-        // 与上方 resize 触发的 WM_SIZE 重建请求经统一调度入口合并去重；
-        // 拖动中提前执行本缩放链时不立即调度（重建耗时，阻塞拖拽模态循环），
-        // 重建由调用方（WM_EXITSIZEMOVE）在释放后统一触发
-        if (dpiChainScheduleRegenerate)
-            scheduleMessageWidgetRegenerate();
+        // 链尾：消息部件按 (lastDpi → curDpi) 做一次轻量刷新（字体/高度换算 +
+        // 宽度重设），一次 DPI 过渡只换算一次；与宽度刷新经同一个 0ms 定时器
+        // 合并执行
+        scheduleMessageImmediateRefresh(lastDpi, curDpi);
     }
     // 注意：这里不再用当前尺寸回写 DPI 物理尺寸基准——系统在缩放设置变更的
     // 拓扑重算、窗口临时跨屏期间会主动改窗口尺寸（且尺寸与其报告的 DPI 可能
@@ -2012,9 +2024,9 @@ void MainWindow::resizeEvent(QResizeEvent *event)
     // 跨屏/缩放回归诊断：一行汇总本帧的 DPI、窗口与关键子部件尺寸（探针脚本
     // test/_textinput_dpi_check/*.ps1 从日志中提取该行比对 144/96 两档期望值）
     qDebug().nospace().noquote() << "诊断 dpi " << qRound(curDpi) << " last " << qRound(lastDpi)
-                                 << " size " << size() << " capture " << captureBase
-                                 << " snapped " << isSnappedToScreenEdge() << " mainWidget "
-                                 << mainWidget->size() << " chatFun " << chatFun->size();
+                                 << " size " << size() << " capture " << captureBase << " snapped "
+                                 << isSnappedToScreenEdge() << " mainWidget " << mainWidget->size()
+                                 << " chatFun " << chatFun->size();
     // chatInput 高度参与 DPI 缩放：本帧已按 144 基准重设 pane 高度；布局可能还
     // 待在事件循环里激活（此时 splitter 高度仍是旧值、sizes 会被按比例重排），
     // 再兜底一次（按基准绝对换算，重复执行结果不变）
@@ -2094,8 +2106,8 @@ bool MainWindow::isSnappedToScreenEdge() const
             continue;
         const QSize w = c->availableGeometry().size();
         if (g.size() == w || g.size() == QSize(w.width() / 2, w.height())
-                || g.size() == QSize(w.width(), w.height() / 2)
-                || g.size() == QSize(w.width() / 2, w.height() / 2))
+            || g.size() == QSize(w.width(), w.height() / 2)
+            || g.size() == QSize(w.width() / 2, w.height() / 2))
             return true;
     }
     return false;
@@ -2296,6 +2308,28 @@ void MainWindow::messageWidgetUpdateSize(qreal curDpi, qreal lastDpi)
              << messageWidgetList.size() << "maxWidth" << maxWidth;
 }
 
+void MainWindow::scheduleMessageImmediateRefresh(qreal fromDpi, qreal toDpi)
+{
+    // DPI 过渡（fromDpi != toDpi）：记录待应用对，一次过渡只换算一次；
+    // 连续过渡在本次执行前到达时合并为“最初 DPI → 最新 DPI”
+    if (fromDpi > 0 && toDpi > 0 && qAbs(fromDpi - toDpi) > 0.5) {
+        if (pendingRefreshFromDpi <= 0)
+            pendingRefreshFromDpi = fromDpi;
+        pendingRefreshToDpi = toDpi;
+    }
+    if (!messageImmediateRefreshTimer.isActive())
+        messageImmediateRefreshTimer.start();
+}
+
+void MainWindow::refreshMessageWidgetsImmediate()
+{
+    const qreal fromDpi = pendingRefreshFromDpi;
+    const qreal toDpi = pendingRefreshToDpi;
+    pendingRefreshFromDpi = 0;
+    pendingRefreshToDpi = 0;
+    refreshMessageWidgets(fromDpi, toDpi);
+}
+
 void MainWindow::scheduleMessageWidthRefresh()
 {
     // 拖拽中 WM_SIZE/resizeEvent 触发非常频繁，逐次对全部消息部件重新量测
@@ -2306,21 +2340,31 @@ void MainWindow::scheduleMessageWidthRefresh()
     messageWidthRefreshTimer.start();
 }
 
-void MainWindow::refreshMessageWidthDuringDrag()
+void MainWindow::refreshMessageWidgetsDuringDrag()
 {
-    // 拖拽已结束（释放后由 messageWidgetRegenerate 完整重建）或正处在 DPI
-    // 缩放链中时不做轻量刷新
-    if (!isSizeMoveDrag || isDpiChanged || messageWidgetList.isEmpty())
+    // 拖拽中的 80ms 合并刷新：释放后定时器仍会触发（拖拽最后几帧的宽度变化
+    // 可能只落在定时器里），因此不检查 isSizeMoveDrag；DPI 缩放链执行期间
+    // 跳过（链尾的 DPI 对刷新负责字号换算）
+    if (isDpiChanged)
+        return;
+    refreshMessageWidgets(curDpi, curDpi);
+}
+
+void MainWindow::refreshMessageWidgets(qreal fromDpi, qreal toDpi)
+{
+    if (messageWidgetList.isEmpty() || isBuildingChatRecord || isSwitchingChatRecord)
         return;
     const int maxWidth = messageWidgetMaxWidth();
-    // 仅上下拉伸/宽度取整后未变化：气泡宽度无需更新，跳过文本重新量测
-    if (maxWidth == lastMessageWidthRefreshMaxWidth)
+    const bool dpiChanged = fromDpi > 0 && toDpi > 0 && qAbs(fromDpi - toDpi) > 0.5;
+    // 宽度与 DPI 都未变化（如仅上下拉伸，或重复请求）：无需重新量测
+    if (!dpiChanged && maxWidth == lastMessageWidthRefreshMaxWidth)
         return;
     lastMessageWidthRefreshMaxWidth = maxWidth;
-    // 同一 DPI（ratio=1）：只按新窗口宽度重设最大宽度与子控件尺寸/字号，
-    // 不重建控件、不重载 WebEngine 页面
-    messageWidgetUpdateSize(curDpi, curDpi);
-    qDebug() << "MainWindow refreshMessageWidthDuringDrag maxWidth" << maxWidth;
+    const qreal cur = dpiChanged ? toDpi : curDpi;
+    const qreal last = dpiChanged ? fromDpi : curDpi;
+    messageWidgetUpdateSize(cur, last);
+    qDebug() << "MainWindow refreshMessageWidgets cur" << cur << "last" << last << "maxWidth"
+             << maxWidth;
 }
 
 void MainWindow::messageWidgetResize(MessageWidget *selfMessageWidget)
@@ -2442,9 +2486,9 @@ void MainWindow::startThread()
 void MainWindow::messageStart()
 {
     // 列表末尾已是本轮接收占位（文本为 null 的 AI 控件）时不重复创建：
-    // 窗口重建的补建场景（messageWidgetRegenerate 内 messageStart 调用）后，
-    // 本轮线程的 started 信号可能迟到派发到本槽。已入库过的 AI 消息文本
-    // 至少为空串（非 null），故 null 文本 AI 控件 ⟺ 未入库的本轮占位
+    // 本轮线程的 started 信号迟到派发到本槽（嵌套事件循环中已创建过占位）时，
+    // 已入库过的 AI 消息文本至少为空串（非 null），故 null 文本 AI 控件
+    // ⟺ 未入库的本轮占位
     if (!messageWidgetList.isEmpty()) {
         MessageWidget *lastMessageWidget = messageWidgetList.last();
         if (lastMessageWidget && !lastMessageWidget->getIsUser()
@@ -2456,8 +2500,7 @@ void MainWindow::messageStart()
     // 否则切换后新发送的流式文本不会渲染
     isContinueShow = true;
     int i = messageWidgetList.size() - 1;
-    // i > 0：列表为空（i = -1）或仅一项时无前置消息可处理；重建恢复接收占位
-    // （messageWidgetRegenerate）时可能在空列表上调用本函数
+    // i > 0：列表为空（i = -1）或仅一项时无前置消息可处理
     if (i > 0) {
         if (messageWidgetList[i]->getIsUser())
             messageWidgetList[i - 1]->removeRenewResponseButton();
@@ -2494,28 +2537,16 @@ void MainWindow::messageStart()
 void MainWindow::queueMessage(const QString &text)
 {
     messageQueue.enqueue(text);
-    // 重建期间只入队不启动处理：待重建完成（全量刷新 setText 结束）后
-    // 由 messageWidgetRegenerate 统一恢复队列，避免流式增量 setText 与全量刷新竞争
-    if (!isProcessing && !isRegenerating) {
+    if (!isProcessing) {
         isProcessing = true;
-        // 启动时处理队列头（最旧的积压文本）而非新入队的 text：重建完成瞬间
-        // （isRegenerating=false 后、恢复逻辑置 isProcessing=true 前）若线程信号
-        // 先触发本函数，直接渲染新文本会跳过积压文本，导致新文本先累积到 message、
-        // 积压文本后处理，渲染顺序错乱；处理队列头保证 FIFO 顺序，积压文本先渲染、
-        // 新文本最后渲染
+        // 启动时处理队列头（最旧的积压文本）而非新入队的 text：保证 FIFO
+        // 顺序，积压文本先渲染、新文本最后渲染
         recvMessage(messageQueue.head());
     }
 }
 
 void MainWindow::recvMessage(const QString &text)
 {
-    // 重建期间暂停队列处理：文本保留在队列中（不累积、不 dequeue），
-    // 重建完成后由 messageWidgetRegenerate 统一恢复，避免流式增量 setText
-    // 与全量刷新 setText 交错竞争
-    if (isRegenerating) {
-        isProcessing = false;
-        return;
-    }
     // 会话切换/新建聊天已清空队列：挂起的排队回调（singleShot）在切换后仍可能执行，
     // 此时无待渲染文本，直接退出，避免后续对空队列 dequeue 的未定义行为
     if (messageQueue.isEmpty()) {
@@ -2579,13 +2610,11 @@ void MainWindow::onThreadFinished()
 
 void MainWindow::messageFinish()
 {
-    // 切换聊天记录/新建聊天/重建进行中不执行收尾：MessageThread::stop()
+    // 切换聊天记录/新建聊天进行中不执行收尾：MessageThread::stop()
     // （terminate+wait）会同步派发 finished 信号，使本函数在
     // applyChatRecordSwitch 中途被提前调用，此时旧控件尚未中止渲染，
     // 收尾操作（补全 setText/布局更新）会与随后的清空销毁流程交错
-    if (isSwitchingChatRecord || isRegenerating) {
-        if (isRegenerating)
-            isSending = false;
+    if (isSwitchingChatRecord) {
         return;
     }
     // 接收真正结束（本函数由线程 finished 信号触发，是补全缺失文本的合适时机）：
@@ -2949,16 +2978,6 @@ void MainWindow::generateCurChatRecord(bool lastIsToggle, bool useThinkExpandLis
             qDebug() << "generateCurChatRecord aborted, pending:" << pendingChatSessionId;
             break;
         }
-
-        // 构建期间又收到窗口尺寸变化触发的重建请求（拖拽释放/最大化等）：当前
-        // 构建的控件宽度已过期，立即中止本次构建，把剩余时间交给最新一次重建：
-        // 待重建标记由 messageWidgetRegenerate 的 do-while 在重建轮结束时消费
-        // （再执行一轮完整重建），此处即刻退出避免旧宽度列表无谓生成到底
-        if (isRegeneratePending) {
-            buildAborted = true;
-            qDebug() << "generateCurChatRecord aborted, regenerate pending";
-            break;
-        }
     }
 
     isBuildingChatRecord = false;
@@ -2970,203 +2989,6 @@ void MainWindow::generateCurChatRecord(bool lastIsToggle, bool useThinkExpandLis
 void MainWindow::getSetTexting(bool state)
 {
     Q_UNUSED(state);
-}
-
-void MainWindow::scheduleMessageWidgetRegenerate()
-{
-    // 已有排队等待执行的重建回调：本次请求合并进去不再重复调度。
-    // 队列中堆积多个回调时，后执行的回调会在重建执行期间进入重入保护再次标记
-    // 待重建，使重建完成后被追加执行一轮（同一次窗口尺寸变化被重复完整重建）；
-    // 合并后由唯一回调在事件循环空闲时执行，重建时读取最新窗口宽度
-    if (isRegenerateScheduled) {
-        qDebug() << "scheduleMessageWidgetRegenerate merged";
-        return;
-    }
-    isRegenerateScheduled = true;
-    qDebug() << "scheduleMessageWidgetRegenerate";
-    QTimer::singleShot(0, this, [this]() {
-        isRegenerateScheduled = false;
-        messageWidgetRegenerate();
-    });
-}
-
-void MainWindow::messageWidgetRegenerate()
-{
-    // 重入保护：正在重建、AI 消息渲染中（嵌套事件循环内 WM_EXITSIZEMOVE 会被再次分发），
-    // 或正在切换聊天记录/新建聊天（消息列表为半成品，重建会与之交错）。
-    // 再次触发时仅标记待重建：当前重建轮由 generateCurChatRecord 的中止检查即刻
-    // 终止（不再完整生成到底），do-while 随后以最新尺寸完整重建一次
-    if (isRegenerating || isSwitchingChatRecord) {
-        isRegeneratePending = true;
-        return;
-    }
-    isRegenerating = true;
-    // 重建已按当前窗口宽度生成全部消息部件：上次拖拽轻量刷新记录的最大宽度
-    // 不再有效，否则首次拖拽到相同宽度时会误判“宽度未变化”而跳过刷新
-    lastMessageWidthRefreshMaxWidth = -1;
-    do {
-        isRegeneratePending = false;
-        if (messageWidgetList.size() != 0) {
-            thinkExpandedList.clear();
-
-            if (isSending) {
-                isContinueShow = false;
-            }
-
-            if (!isSending) {
-                currentScrollValue = chatShow->verticalScrollBar()->value();
-                maxScrollValue = chatShow->verticalScrollBar()->maximum();
-            }
-
-            saveCurChatRecord();
-            for (int i = 0; i < messageWidgetList.size(); i++) {
-                MessageWidget *messageWidget = messageWidgetList[i];
-                if (!messageWidget->getIsUser()) {
-                    thinkExpandedList.append(messageWidget->getThinkIsExpanded());
-                }
-            }
-
-            // 重建前记录本轮接收控件（列表最后一项）是否已渲染过文本：非 null 时
-            // 占位消息已保存入库（重建后列表末尾的 AI 控件即其重建版），下方
-            // isSending 分支可恢复接收指针；null 时占位消息被保存过滤
-            // （saveCurChatRecord 跳过 null 的 AI 消息），重建后本轮控件不存在
-            bool recvWidgetHasText = false;
-            if (!messageWidgetList.isEmpty()) {
-                MessageWidget *recvWidget = messageWidgetList.last();
-                recvWidgetHasText = recvWidget && !recvWidget->getText().isNull();
-            }
-
-            // 重建期间置空接收指针，防止嵌套事件循环中消息回调访问旧控件
-            // 先中止各控件的渲染等待栈（同 resetRecvChain）：窗口重建由嵌套事件循环
-            // 内的 WM_EXITSIZEMOVE 触发时，旧控件的 setText/buildAiUi 仍在等待子控件
-            // 渲染，控件销毁后渲染栈继续访问悬空成员会崩溃
-            for (MessageWidget *oldMessageWidget : messageWidgetList) {
-                if (oldMessageWidget)
-                    oldMessageWidget->abortRendering();
-            }
-            messageRecvWidget = nullptr;
-            messageWidgetList.clear();
-
-            for (int i = 0; i < chatShow->count(); i++) {
-                QWidget *itemWidget = chatShow->itemWidget(chatShow->item(i));
-                if (itemWidget)
-                    itemWidget->deleteLater();
-            }
-            chatShow->clear();
-
-            if (!isSending) {
-                generateCurChatRecord(true, true);
-                QTimer::singleShot(5, this, &MainWindow::setScrollValue);
-                // 接收已结束（AI 输出完毕）：全量刷新 setText() 已用保存的完整消息渲染。
-                // 但重建前队列可能仍有积压（AI 输出速度大于渲染速度，thread 结束后未处理
-                // 的文本仍在队列中）：重建完成后队列恢复的 recvMessage 仍需增量渲染补全，
-                // 因此队列非空时恢复最后一条 AI 消息控件的接收指针（否则积压文本只累积
-                // 到 message 不显示，最终消息缺尾部）
-                if (!messageQueue.isEmpty() && !messageWidgetList.isEmpty()
-                    && !messageWidgetList.last()->getIsUser()) {
-                    messageRecvWidget = messageWidget;
-                    itemRecvHLayout = itemHLayout;
-                    itemRecvWidget = itemWidget;
-                    recvItem = item;
-                    isContinueShow = true;
-                }
-            } else {
-                generateCurChatRecord(false, true);
-                // 恢复或重建接收指针（本轮 AI 控件在重建后是否存在）：
-                // - messageRecvWidget 非空：重建期间线程启动（started 信号在
-                //   嵌套事件循环中派发）已由 messageStart 创建占位，保留
-                // - 本轮接收控件已渲染过文本时，重建后列表末尾的 AI 控件即其
-                //   重建版，可恢复接收指针
-                // - 本轮占位文本为 null 时（空文本自动重试、响应首块未到、
-                //   重新生成尚无输出）占位消息被保存过滤、重建后不存在：不能
-                //   把接收指针指向列表末尾控件——它是用户消息或上一轮 AI 控件，
-                //   本轮空回复收尾会把该控件 setText 清空并从聊天区删除（用户
-                //   消息部件被误删），列表缺失还会使后续保存把数据库同步截断
-                //   （DELETE seq >= diffIndex 后按新列表重插）。此时按
-                //   messageStart 的占位创建流程重建接收占位控件，使空回复
-                //   收尾（移除占位 + 自动重试）与流式增量渲染链路保持完整
-                if (messageRecvWidget) {
-                    // 已在重建期间就绪，不处理
-                } else if (recvWidgetHasText && !messageWidgetList.isEmpty()
-                           && !messageWidgetList.last()->getIsUser()) {
-                    messageRecvWidget = messageWidget;
-                    itemRecvHLayout = itemHLayout;
-                    itemRecvWidget = itemWidget;
-                    recvItem = item;
-                    isContinueShow = true;
-                } else {
-                    messageStart();
-                }
-                // 重建期间到达的追加文本只累积在 message（isContinueShow=false 时不渲染）。
-                // 线程完成信号到达时（onThreadFinished）messageFinish 不会提前执行：队列冻结
-                // 期间 messageQueue 必然非空（或重建前已清空），故重建期间 isSending 保持 true，
-                // 此处正常恢复接收指针；重建完成后队列恢复处理，待队列清空时由 recvMessage
-                // 触发 messageFinish 统一收尾（补全尾部文本、移除 loading）。下方 !isSending
-                // 分支为防御性兜底（若未来触发机制变化，重建期间接收已结束则补做收尾）
-                if (!isSending && messageRecvWidget) {
-                    if (messageRecvWidget->getText() != message) {
-                        messageRecvWidget->setText(message);
-                        updateItemLayout(itemRecvWidget, messageRecvWidget, recvItem);
-                        ensureFrameStyle("regenerate");
-                    }
-                    if (!messageRecvWidget->getIsRemoveloadingWidget()) {
-                        messageRecvWidget->removeLoadingWidget();
-                        messageRecvWidget->updateFunWidgetSize(curDpi, initDpi);
-                    }
-                    if (messageRecvWidget && itemRecvWidget && itemRecvHLayout && recvItem) {
-                        updateItemLayout(itemRecvWidget, messageRecvWidget, recvItem);
-                    }
-                    if (message.isEmpty() && !messageWidgetList.isEmpty()
-                        && chatShow->count() > 0) {
-                        // 同上：不能同步 delete —— 控件可能仍停留在渲染等待的嵌套
-                        // 事件循环中，改用 abortRendering 接管销毁时机（摘除父级，
-                        // 渲染栈退出后再销毁）
-                        MessageWidget *lastMessageWidget = messageWidgetList.takeLast();
-                        if (lastMessageWidget)
-                            lastMessageWidget->abortRendering();
-                        int last = chatShow->count() - 1;
-                        QWidget *itemWidget = chatShow->itemWidget(chatShow->item(last));
-                        if (itemWidget)
-                            itemWidget->deleteLater();
-                        QListWidgetItem *lastItem = chatShow->takeItem(last);
-                        delete lastItem;
-                        // 空文本自动重试（判定同 messageFinish 路径）：次数上限与
-                        // "用户主动停止即结束"统一在 messageRenewResponse(isAutoRetry=true) 内处理
-                        messageRenewResponse(true);
-                    }
-                }
-            }
-        }
-    } while (isRegeneratePending && !hasPendingChatSwitch);
-    isRegenerating = false;
-    // 重建期间被推迟的切换请求（点击落在重建的嵌套事件循环内）：重建完成后执行。
-    // 切换优先于继续重建：切换会重置接收链与当前会话，重建轮据此提前退出
-    // （待重建标记由切换收尾重新调度，在切换后的列表上再重建一次）；
-    // 切换内部会重置接收链与队列状态，下方队列恢复检查随之按新会话状态判断
-    if (hasPendingChatSwitch)
-        requestChatRecordSwitch(pendingChatSessionId, pendingChatSwitchIsNewChat);
-    // 重建完成：恢复队列处理（重建期间 queueMessage 只入队、recvMessage 暂停，
-    // 文本保留在队列中）。延迟到重建栈退出后执行：接收仍在进行（isSending）或
-    // 接收已结束但队列仍有积压（AI 输出完毕时未渲染的尾部文本）时，逐条增量渲染
-    // 补全到接收控件（!isSending 分支已在重建时恢复接收指针），避免与重建收尾的
-    // 全量刷新 setText 交错；队列为空时无处理需求
-    if (!isProcessing && !messageQueue.isEmpty()) {
-        isProcessing = true;
-        QTimer::singleShot(0, this, [this]() {
-            // messageQueue.head() 在此延迟回调执行时才求值：重建完成置 isProcessing 后、
-            // 本回调执行前，线程可能已触发 queueMessage 并经其同步处理链（2557 行）
-            // 把积压文本全部消费完（dequeue 至队列空）。此时 head() 返回空值，
-            // 不能将空文本传给 recvMessage；队列为空则还原处理标志，避免空渲染，
-            // 也避免 isProcessing 残留为 true 导致后续队列处理链无法启动。
-            // （队列收尾触发 messageFinish 已由实际处理最后一条文本的 recvMessage 分支负责，
-            // 此处无需重复）
-            if (!messageQueue.isEmpty()) {
-                recvMessage(messageQueue.head());
-            } else {
-                isProcessing = false;
-            }
-        });
-    }
 }
 
 void MainWindow::setScrollValue()
@@ -3241,28 +3063,24 @@ void MainWindow::requestChatRecordSwitch(int sessionId, bool isNewChat)
     pendingChatSwitchIsNewChat = isNewChat;
     hasPendingChatSwitch = true;
 
-    // 已有切换流程或消息列表重建（窗口尺寸变化触发）在进行：本次点击只排队。
+    // 已有切换流程在进行：本次点击只排队。
     // 构建消息列表期间会进入控件渲染的嵌套事件循环，快速连点即在此时重入：
     // 若立即执行，半成品列表会被保存回数据库（会话记录被截断），且正在构建的旧
     // 流程会把剩余消息追加到新列表里（显示与记录不符）
-    if (isSwitchingChatRecord || isRegenerating) {
+    if (isSwitchingChatRecord) {
         qDebug() << "requestChatRecordSwitch pending:" << sessionId << isNewChat;
         return;
     }
 
     isSwitchingChatRecord = true;
     // 连续快速点击只保留最后一次目标：每轮先清待执行标记，本轮结束后若期间
-    // 又收到点击则继续执行（同 messageWidgetRegenerate 的待重建处理）
+    // 又收到点击则继续执行
     do {
         hasPendingChatSwitch = false;
         qDebug() << "applyChatRecordSwitch:" << pendingChatSessionId << pendingChatSwitchIsNewChat;
         applyChatRecordSwitch(pendingChatSessionId, pendingChatSwitchIsNewChat);
     } while (hasPendingChatSwitch);
     isSwitchingChatRecord = false;
-    // 切换/构建期间被推迟的窗口重建请求（WM_EXITSIZEMOVE 等触发的 messageWidgetRegenerate）：
-    // 此时消息列表已构建完成，延迟到事件循环空闲时执行（经统一调度入口合并去重）
-    if (isRegeneratePending && !isRegenerating)
-        scheduleMessageWidgetRegenerate();
 }
 
 void MainWindow::applyChatRecordSwitch(int sessionId, bool isNewChat)

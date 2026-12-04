@@ -94,7 +94,7 @@ private:
     // resizeEvent 的 isDpiChanged 缩放链——窗口与全部部件按 DPI 比例缩放、
     // 各部件 updateSize 重设几何与字体、消息部件（WebEngineView/CodeEditor）
     // 以新字号重建，保证部件物理大小跨屏一致
-    void applyScreenDpiChange(int newDpi, bool scheduleRegenerate = true);
+    void applyScreenDpiChange(int newDpi);
     // 窗口所在屏变化（QWindow::screenChanged）：系统 DPI 设置变更时窗口在
     // 拓扑重算中会临时跨屏再回到原屏，期间按临时屏 DPI 执行过缩放链，回到
     // 原屏后没有可靠的 WM_DPICHANGED 时序，界面会停留在临时屏字号/尺寸上
@@ -163,12 +163,13 @@ private:
     void saveCurChatRecord(bool withholdCurSession = false);
     void chatRecordsGenerateItem(QString searchText = "");
     void generateCurChatRecord(bool lastIsToggle = true, bool useThinkExpandList = false);
-    // 统一的窗口重建调度入口：合并同一时间内多个来源的重建请求（拖拽释放、setText
-    // 渲染结束、切换收尾等），保证事件队列中最多只有一个待执行的重建回调。多个回调
-    // 先后执行时，后执行的回调会在重建中途进入重入保护再次标记待重建，使同一次窗口
-    // 尺寸变化被重复完整重建（连续重建）
-    void scheduleMessageWidgetRegenerate();
-    void messageWidgetRegenerate();
+    // 流式追加期间被按下界面的移动/拉伸（DefWindowProc 会启动原生模态循环，压在
+    // MessageWidget 的渲染等待 QEventLoop::exec 之上，导致松开鼠标前该 setText
+    // 无法返回、流式停摆）：nativeEvent 在渲染等待进行中暂缓启动，等渲染等待结束
+    // 后由本函数在顶层用当前光标位置重放 WM_NCLBUTTONDOWN，交回 DefWindowProc 启动
+    // 真正的 OS 模态循环——snap 靠边效果完整保留
+    void replayNativeResize();
+    void cancelPendingNativeResize();
     // 切换聊天记录/新建聊天的重入保护：generateCurChatRecord 创建 MessageWidget 时会进入
     // 渲染等待的嵌套事件循环，快速连续点击的记录列表事件会在构建中途重入本流程。
     // 重入时只记录最新目标，等当前流程（切换/重建）结束后统一执行，避免半成品列表
@@ -194,11 +195,18 @@ private:
     // 内文本/代码块的字体与尺寸（不重建控件，避免阻塞拖拽模态循环），
     // 使消息区域在未释放鼠标时就呈现正确比例
     void messageWidgetUpdateSize(qreal curDpi, qreal lastDpi);
-    // 同 DPI 横向拉伸（拖拽中未释放鼠标）中的消息宽度轻量刷新调度：
-    // 拖拽期间 resizeEvent/WM_SIZE 触发非常频繁，按定时器节流后统一执行一次
-    // （只重设最大宽度与子控件尺寸/字号，不重建控件、不重载 WebEngine 页面）
+    // 非拖拽宽度变化（最大化/恢复/Snap/程序化 resize）与 DPI 过渡的立即刷新：
+    // 0ms 单次触发合并同一事件循环内的多次请求；fromDpi/toDpi 有效时表示
+    // DPI 过渡（DPI 链尾传入 lastDpi/curDpi），一次过渡只换算一次
+    void scheduleMessageImmediateRefresh(qreal fromDpi = 0, qreal toDpi = 0);
+    void refreshMessageWidgetsImmediate();
+    // 拖拽中的宽度轻量刷新调度：拖拽期间 resizeEvent/WM_SIZE 触发非常频繁，
+    // 按 80ms 合并后统一执行一次；释放后定时器仍会补上最终宽度
     void scheduleMessageWidthRefresh();
-    void refreshMessageWidthDuringDrag();
+    void refreshMessageWidgetsDuringDrag();
+    // 按“待应用 DPI 对 + 当前窗口宽度”执行一次轻量刷新；最大宽度与 DPI 均
+    // 未变化时跳过
+    void refreshMessageWidgets(qreal fromDpi, qreal toDpi);
 
     // 用户消息 item 的右侧留白：用户消息 ImageLabel 右边缘与 chatShow 右边缘的距离，
     // 同时也是 AI 消息达到最大宽度时右边缘的对齐基准
@@ -243,17 +251,13 @@ private:
 
     bool isShowFirst;
     bool isProcessing;
-    bool isRegenerating;
-    bool isRegeneratePending;
-    // 已有排队等待执行的重建回调（scheduleMessageWidgetRegenerate 去重标记）
-    bool isRegenerateScheduled;
     // generateCurChatRecord 正在按会话加载构建消息列表（列表为半成品，禁止序列化写回数据库）
     bool isBuildingChatRecord;
     // 上一次构建被连续点击中止（列表只含部分消息，不代表任何会话的完整内容）
     bool isChatRecordBuildAbandoned;
     // 切换聊天记录/新建聊天流程执行中（含被推迟目标的执行阶段）
     bool isSwitchingChatRecord;
-    // 构建/重建期间收到、等待执行的切换目标（快速连续点击只保留最后一次）
+    // 构建期间收到、等待执行的切换目标（快速连续点击只保留最后一次）
     bool hasPendingChatSwitch;
     bool pendingChatSwitchIsNewChat;
     int pendingChatSessionId = -1;
@@ -272,8 +276,6 @@ private:
     // bool isScreenMax;
     // bool isScreenHalf;
     // QRect lastNormalGeometry;
-    int dragStartWidth;
-    int dragStartHeight;
     // DPI 缩放的物理尺寸基准（见 dpiScaledSize）：只在用户主动改变窗口尺寸时
     // 更新；系统在 DPI 切换过渡期临时缩放窗口、DPI 缩放链内部的 resize 都
     // 不更新，保证多次跨屏拖动 / 系统缩放设置变化后尺寸不漂移
@@ -289,8 +291,6 @@ private:
     int chatInputGripStartY;
     QList<int> chatInputGripStartSizes;
     bool isSizeMoveDrag;
-    bool dragRegenerateDone;
-    bool pendingRegenerateAfterResize;
     // 拖拽中 WM_MOVING 检测到窗口中心进入 DPI 不同的屏（跨 DPI 屏拖动）：
     // 系统随后会按 DPI 缩放窗口并触发 resizeEvent，由 resizeEvent 提前执行
     // 完整 DPI 缩放链（见 resizeEvent 拦截），避免与释放时缩放链重复缩放
@@ -302,18 +302,32 @@ private:
     // 本次拖拽中用户拖动窗口边缘拉伸过（收到 WM_SIZING）：此时最终尺寸是用户
     // 设定的尺寸，跨屏释放后不得按 DPI 基准覆盖（仅移动的跨屏拖动才按基准校正）
     bool userResizeDuringDrag;
-    // 当前 DPI 缩放链是否调度消息重建（applyScreenDpiChange 参数透传给
-    // resizeEvent 的 isDpiChanged 链尾）：拖动中提前执行的缩放链不立即重建，
-    // 由 WM_EXITSIZEMOVE 在释放后统一触发，避免阻塞拖拽模态循环
-    bool dpiChainScheduleRegenerate;
-    bool isMinimizedState;
-    int lastRegenerateWidth;
-    int lastRegenerateHeight;
     // 拖拽中消息宽度轻量刷新的节流定时器与上次刷新的最大宽度：
     // 单次触发型定时器保证一次拖拽中的连续 resize 只做一次刷新；
     // 最大宽度未变化（仅上下拉伸）时跳过，避免无谓的文本重新量测
     QTimer messageWidthRefreshTimer;
+    // 非拖拽宽度变化（最大化/恢复/Snap/程序化 resize）与 DPI 过渡的立即
+    // 轻量刷新：0ms 单次触发合并同一事件循环内的多次请求
+    QTimer messageImmediateRefreshTimer;
+    // 待应用的 DPI 过渡（from → to）：DPI 链尾设置、执行一次后清零；
+    // 连续过渡合并为“最初 DPI → 最新 DPI”，保证一次过渡只换算一次
+    qreal pendingRefreshFromDpi = 0;
+    qreal pendingRefreshToDpi = 0;
     int lastMessageWidthRefreshMaxWidth = -1;
+    // 被暂缓的界面移动/拉伸：渲染等待进行中收到 WM_NCLBUTTONDOWN 时记录命中区域，
+    // 由 nativeResizeReplayTimer 轮询到渲染等待结束后在顶层重放（见 replayNativeResize）
+    bool pendingNativeResize = false;
+    int pendingNativeResizeHit = 0;
+    // 本次被暂缓的按下是否构成双击的第二击：首击若在渲染等待中被吞掉，
+    // 系统不会再生成 WM_NCLBUTTONDBLCLK，由这里配对并补发
+    bool pendingPressIsDouble = false;
+    // 最近一次被当作单击吞掉的标题栏点击（时间戳/屏幕坐标），用于识别双击
+    qint64 lastDeferredClickTick = 0;
+    QPoint lastDeferredClickPos;
+    QTimer nativeResizeReplayTimer;
+    // 正在补发非客户区按下（replayNativeResize / 点击补发）：nativeEvent 收到
+    // 自己发出的 WM_NCLBUTTONDOWN 时不再暂缓，直接交给 DefWindowProc 启动模态循环
+    bool isReplayingNativePress = false;
     // bool isChangeRectFirst;
     QList<QScreen *> screens;
     // RegionEnum regionDir;
