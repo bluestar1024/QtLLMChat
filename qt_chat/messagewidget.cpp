@@ -193,7 +193,11 @@ void MessageWidget::buildUserUi()
 void MessageWidget::buildAiUi()
 {
     ++renderDepth;
+    if (appContext)
+        appContext->pushRenderWait();
     buildAiUiImpl();
+    if (appContext)
+        appContext->popRenderWait();
     if (--renderDepth == 0 && destroyPending)
         deleteLater();
 }
@@ -917,7 +921,11 @@ void MessageWidget::removeRenewResponseButton()
 void MessageWidget::setText(const QString &text)
 {
     ++renderDepth;
+    if (appContext)
+        appContext->pushRenderWait();
     setTextImpl(text);
+    if (appContext)
+        appContext->popRenderWait();
     if (--renderDepth == 0 && destroyPending)
         deleteLater();
 }
