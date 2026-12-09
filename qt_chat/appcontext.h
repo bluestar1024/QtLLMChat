@@ -56,6 +56,10 @@ public:
     int titleFontPointSize() const;
     int titleFontPixelSize() const;
     void setTitleFontPixelSize(int size);
+    // 当前屏幕 DPI：控件构造时据此把 144 基准的像素常量换算成实际物理像素。
+    // MainWindow 在窗口首次构造、跨屏切换 DPI 时写入；默认 144（基准屏）
+    qreal currentDpi() const;
+    void setCurrentDpi(qreal dpi);
     int buttonFontPointSize() const;
     // QToolTip 提示文字的字号（像素）：pointSize 字体的度量按应用字体 DPI
     // 解析，提示窗口却按自己所在屏的 DPI 绘制，跨 DPI 屏时两者不一致（本项
@@ -125,6 +129,7 @@ private:
     int titleFontPixelSize_;
     int buttonFontPointSize_;
     int buttonFontPixelSize_;
+    qreal currentDpi_ = 144.0;
 
     QColor textEditFullBGColor_;
     QColor textEditFullBGTColor_;

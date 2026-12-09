@@ -47,6 +47,8 @@ protected:
 private:
     void initUI();
     void updateSize();
+    // 144 基准像素 → 当前屏 DPI 下的物理像素
+    int scaledPx(int base) const;
 
     AppContext *appContext;
     bool isShowThinkContent;

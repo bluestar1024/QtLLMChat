@@ -1,5 +1,6 @@
 #include "thinkingbutton.h"
 #include "appcontext.h"
+#include "dpiutil.h"
 
 #include <QtGui/QCursor>
 #include <QtGui/QPixmap>
@@ -41,7 +42,7 @@ void ThinkingButton::initUI()
     }
     textLabel->adjustSize();
 
-    int iconSize = textLabel->height() - 6;
+    int iconSize = qMax(textLabel->height() - scaledPx(6), 1);
 
     leftIconLabel = new QLabel;
     leftIconLabel->setFixedSize(iconSize, iconSize);
@@ -59,7 +60,8 @@ void ThinkingButton::initUI()
     mainLayout->addWidget(leftIconLabel);
     mainLayout->addWidget(textLabel);
     mainLayout->addWidget(rightIconLabel);
-    mainLayout->setContentsMargins(5, 5, 5, 5);
+    mainLayout->setContentsMargins(
+            DpiUtil::scaleMargins(QMargins(5, 5, 5, 5), appContext->currentDpi()));
     mainLayout->setSpacing(0);
 
     updateSize();
@@ -67,9 +69,14 @@ void ThinkingButton::initUI()
 
 void ThinkingButton::updateSize()
 {
-    int w = leftIconLabel->width() + textLabel->width() + rightIconLabel->width() + 10;
-    int h = textLabel->height() + 10;
+    int w = leftIconLabel->width() + textLabel->width() + rightIconLabel->width() + scaledPx(10);
+    int h = textLabel->height() + scaledPx(10);
     setFixedSize(w, h);
+}
+
+int ThinkingButton::scaledPx(int base) const
+{
+    return DpiUtil::scalePx(base, appContext->currentDpi());
 }
 
 void ThinkingButton::updateDpiSize()
@@ -83,7 +90,7 @@ void ThinkingButton::updateDpiSize()
     }
     textLabel->adjustSize();
     // 图标按新标签高度重算（与 initUI 的换算一致），右侧箭头保持当前展开态方向
-    const int iconSize = qMax(textLabel->height() - 6, 1);
+    const int iconSize = qMax(textLabel->height() - scaledPx(6), 1);
     leftIconLabel->setFixedSize(iconSize, iconSize);
     leftIconLabel->setPixmap(QPixmap(thinkingIconPath)
                                     .scaled(iconSize, iconSize, Qt::KeepAspectRatio,
@@ -113,7 +120,8 @@ void ThinkingButton::paintEvent(QPaintEvent *)
     painter.setRenderHint(QPainter::Antialiasing);
 
     QPainterPath path;
-    path.addRoundedRect(rect(), 10, 10);
+    const int radius = DpiUtil::scalePx(10, appContext->currentDpi());
+    path.addRoundedRect(rect(), radius, radius);
 
     painter.setPen(Qt::NoPen);
     painter.setBrush(QBrush(backgroundColor));
@@ -127,7 +135,7 @@ void ThinkingButton::mousePressEvent(QMouseEvent *e)
     if (e->button() == Qt::LeftButton) {
         isShowThinkContent = !isShowThinkContent;
 
-        int iconSize = textLabel->height() - 6;
+        int iconSize = qMax(textLabel->height() - scaledPx(6), 1);
         QString path = isShowThinkContent ? arrowUpPath : arrowDownPath;
         rightIconLabel->setPixmap(QPixmap(path).scaled(iconSize, iconSize, Qt::KeepAspectRatio,
                                                        Qt::SmoothTransformation));
@@ -139,7 +147,7 @@ void ThinkingButton::mousePressEvent(QMouseEvent *e)
 void ThinkingButton::setIsShowThinkContent(bool show)
 {
     isShowThinkContent = show;
-    int iconSize = textLabel->height() - 6;
+    int iconSize = qMax(textLabel->height() - scaledPx(6), 1);
     QString path = show ? arrowUpPath : arrowDownPath;
     rightIconLabel->setPixmap(QPixmap(path).scaled(iconSize, iconSize, Qt::KeepAspectRatio,
                                                    Qt::SmoothTransformation));

@@ -1,10 +1,17 @@
 #include "codeshow.h"
 #include "appcontext.h"
+#include "dpiutil.h"
 
 #include <QtCore/QPointer>
 #include <QtGui/QIcon>
 #include <QtGui/QPalette>
 #include <QtGui/QTextOption>
+
+// 代码块四周的描边内衬：布局边距与代码区宽度必须由同一常量推导。
+// 布局边距固定为 1px（与 paintEvent 的 1px 描边一致）
+namespace {
+constexpr int kBorderWidth = 1;
+} // namespace
 
 CodeShow::CodeShow(AppContext *appContext, const QString &codeText, const QString &lexerName,
                    std::function<void()> sizeFinishFun, int maxWidth, QWidget *parent)
@@ -28,6 +35,7 @@ CodeShow::~CodeShow() { }
 void CodeShow::setupUI()
 {
     qDebug() << "CodeShow setupUI start" << this;
+    const qreal dpi = appContext->currentDpi();
     topWidget = new QWidget();
     topSubLeftWidget = new QWidget();
     topSubRightWidget = new QWidget();
@@ -51,40 +59,41 @@ void CodeShow::setupUI()
     label->adjustSize();
 
     qDebug() << "CodeShow setupUI ing1" << this;
-    int topHeight = qMax(label->height(), 24);
+    int topHeight = qMax(label->height(), DpiUtil::scalePx(24, dpi));
     topWidget->setFixedHeight(topHeight);
     topSubLeftWidget->setFixedHeight(topHeight);
     topSubRightWidget->setFixedHeight(topHeight);
 
     qDebug() << "CodeShow setupUI ing2" << this;
+    const int buttonSize = qMax(topHeight - DpiUtil::scalePx(10, dpi), 1);
     toggleThemeButton = new PushButton(appContext, "日间主题");
-    toggleThemeButton->setFixedSize(topHeight - 10, topHeight - 10);
+    toggleThemeButton->setFixedSize(buttonSize, buttonSize);
     lightThemeImagesPath = appContext->imagesDir() + "/light_theme.png";
     darkThemeImagesPath = appContext->imagesDir() + "/dark_theme.png";
     toggleThemeButton->setIcon(QIcon(lightThemeImagesPath));
-    toggleThemeButton->setIconSize(QSize(topHeight - 10, topHeight - 10));
+    toggleThemeButton->setIconSize(QSize(buttonSize, buttonSize));
     toggleThemeButton->setStyleSheet("border: none; background: transparent;");
     connect(toggleThemeButton, &QPushButton::clicked, this, &CodeShow::toggleThemeStyle);
 
     qDebug() << "CodeShow setupUI ing3" << this;
     wordWrapButton = new PushButton(appContext, "折叠成单行");
-    wordWrapButton->setFixedSize(topHeight - 10, topHeight - 10);
+    wordWrapButton->setFixedSize(buttonSize, buttonSize);
     lightWordWrapImagesPath = appContext->imagesDir() + "/light_word_wrap.png";
     lightSingleLineImagesPath = appContext->imagesDir() + "/light_single_line.png";
     darkWordWrapImagesPath = appContext->imagesDir() + "/dark_word_wrap.png";
     darkSingleLineImagesPath = appContext->imagesDir() + "/dark_single_line.png";
     wordWrapButton->setIcon(QIcon(lightSingleLineImagesPath));
-    wordWrapButton->setIconSize(QSize(topHeight - 10, topHeight - 10));
+    wordWrapButton->setIconSize(QSize(buttonSize, buttonSize));
     wordWrapButton->setStyleSheet("border: none; background: transparent;");
     connect(wordWrapButton, &QPushButton::clicked, this, &CodeShow::setLineWordWrapMode);
 
     qDebug() << "CodeShow setupUI ing4" << this;
     codeCopyButton = new PushButton(appContext, "复制代码");
-    codeCopyButton->setFixedSize(topHeight - 10, topHeight - 10);
+    codeCopyButton->setFixedSize(buttonSize, buttonSize);
     lightCodeCopyImagesPath = appContext->imagesDir() + "/light_code_copy.png";
     darkCodeCopyImagesPath = appContext->imagesDir() + "/dark_code_copy.png";
     codeCopyButton->setIcon(QIcon(lightCodeCopyImagesPath));
-    codeCopyButton->setIconSize(QSize(topHeight - 10, topHeight - 10));
+    codeCopyButton->setIconSize(QSize(buttonSize, buttonSize));
     codeCopyButton->setStyleSheet("border: none; background: transparent;");
     connect(codeCopyButton, &QPushButton::clicked, this, &CodeShow::copyCode);
 
@@ -97,8 +106,9 @@ void CodeShow::setupUI()
 
     QHBoxLayout *topSubRightHLayout = new QHBoxLayout(topSubRightWidget);
     topSubRightHLayout->setAlignment(Qt::AlignRight);
-    topSubRightHLayout->setContentsMargins(0, 5, 0, 5);
-    topSubRightHLayout->setSpacing(5);
+    topSubRightHLayout->setContentsMargins(
+            DpiUtil::scaleMargins(QMargins(0, 5, 0, 5), dpi));
+    topSubRightHLayout->setSpacing(DpiUtil::scalePx(5, dpi, 0));
     topSubRightHLayout->addWidget(toggleThemeButton);
     topSubRightHLayout->addWidget(wordWrapButton);
     topSubRightHLayout->addWidget(codeCopyButton);
@@ -106,10 +116,10 @@ void CodeShow::setupUI()
     QHBoxLayout *topHLayout = new QHBoxLayout(topWidget);
     topHLayout->addWidget(topSubLeftWidget, 0, Qt::AlignLeft);
     topHLayout->addWidget(topSubRightWidget, 0, Qt::AlignRight);
-    topHLayout->setContentsMargins(10, 0, 10, 0);
+    topHLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(10, 0, 10, 0), dpi));
 
     qDebug() << "CodeShow setupUI ing6" << this;
-    codeEdit = new CodeEditor(appContext, maxWidth - 2);
+    codeEdit = new CodeEditor(appContext, qMax(maxWidth - 2 * kBorderWidth, 1));
     qDebug() << "CodeShow setupUI ing9" << this;
     // lambda 捕获 QPointer 而非裸 this：CodeEditor 析构链中可能仍触发此连接
     // （CodeShow 的 disconnectAll 尚未执行），对象已销毁时必须安全跳过，
@@ -119,7 +129,8 @@ void CodeShow::setupUI()
         if (!self)
             return;
         self->setFixedSize(self->maxWidth,
-                           self->codeEdit->height() + self->topWidget->height() + 2);
+                           self->codeEdit->height() + self->topWidget->height()
+                                   + 2 * kBorderWidth);
         emit self->setSizeFinished();
     });
     qDebug() << "CodeShow setupUI ing91" << this;
@@ -129,7 +140,7 @@ void CodeShow::setupUI()
     QVBoxLayout *mainVLayout = new QVBoxLayout(this);
     mainVLayout->addWidget(topWidget);
     mainVLayout->addWidget(codeEdit);
-    mainVLayout->setContentsMargins(1, 1, 1, 1);
+    mainVLayout->setContentsMargins(kBorderWidth, kBorderWidth, kBorderWidth, kBorderWidth);
     mainVLayout->setSpacing(0);
 
     qDebug() << "CodeShow setupUI ing8" << this;
@@ -143,7 +154,8 @@ void CodeShow::paintEvent(QPaintEvent *event)
     painter.setRenderHint(QPainter::Antialiasing);
     QPen pen(borderColor);
     painter.setPen(pen);
-    painter.drawRoundedRect(rect(), 10, 10);
+    painter.drawRoundedRect(rect(), DpiUtil::scalePx(10, appContext->currentDpi()),
+                            DpiUtil::scalePx(10, appContext->currentDpi()));
 }
 
 QString CodeShow::getText() const
@@ -160,7 +172,7 @@ void CodeShow::setText(const QString &codeText, const QString &lexerName)
     this->codeText = codeText;
     this->lexerName = lexerName;
     codeEdit->highlightCode(codeText, lexerName);
-    codeEdit->setFixedWidth(maxWidth - 2);
+    codeEdit->setFixedWidth(qMax(maxWidth - 2 * kBorderWidth, 1));
 }
 
 bool CodeShow::hasSelectedText() const
@@ -180,14 +192,13 @@ void CodeShow::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
         label->setFont(font);
     }
     label->adjustSize();
-    // 顶栏高度与按钮尺寸按标签高度重算（与 setupUI 的换算一致：setupUI 用固定
-    // 24 作为顶栏最小高度，不做 DPI 缩放，这里保持一致，保证拖动中与释放后
-    // 重建的结果相同）
-    const int topHeight = qMax(label->height(), 24);
+    // 顶栏高度与按钮尺寸按标签高度重算；顶栏最小高度与按钮内缩按当前 DPI
+    // 从 144 基准换算，保证拖动中与释放后重建的结果相同
+    const int topHeight = qMax(label->height(), DpiUtil::scalePx(24, curDpi));
     topWidget->setFixedHeight(topHeight);
     topSubLeftWidget->setFixedHeight(topHeight);
     topSubRightWidget->setFixedHeight(topHeight);
-    const int buttonSize = qMax(topHeight - 10, 1);
+    const int buttonSize = qMax(topHeight - DpiUtil::scalePx(10, curDpi), 1);
     toggleThemeButton->setFixedSize(buttonSize, buttonSize);
     toggleThemeButton->setIconSize(QSize(buttonSize, buttonSize));
     wordWrapButton->setFixedSize(buttonSize, buttonSize);
@@ -197,11 +208,20 @@ void CodeShow::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
     if (QHBoxLayout *leftLayout = qobject_cast<QHBoxLayout *>(topSubLeftWidget->layout()))
         leftLayout->setContentsMargins(0, (topHeight - label->height()) / 2, 0,
                                        (topHeight - label->height()) / 2);
-    // 宽度与代码区宽度按新最大宽度设置（代码区宽 = 本控件宽 - 2，与构造一致）
+    // 顶栏左右内边距与右侧按钮间距同样按新 DPI 换算
+    if (QHBoxLayout *rightLayout = qobject_cast<QHBoxLayout *>(topSubRightWidget->layout())) {
+        rightLayout->setContentsMargins(
+                DpiUtil::scaleMargins(QMargins(0, 5, 0, 5), curDpi));
+        rightLayout->setSpacing(DpiUtil::scalePx(5, curDpi, 0));
+    }
+    if (QHBoxLayout *topLayout = qobject_cast<QHBoxLayout *>(topWidget->layout()))
+        topLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(10, 0, 10, 0), curDpi));
+    // 宽度与代码区宽度按新最大宽度设置（代码区宽 = 本控件宽 - 边框，与构造一致）
     maxWidth = newMaxWidth;
-    codeEdit->setFixedWidth(qMax(maxWidth - 2, 1));
+    codeEdit->setFixedWidth(qMax(maxWidth - 2 * kBorderWidth, 1));
     codeEdit->updateSize(curDpi, lastDpi);
-    setFixedSize(maxWidth, codeEdit->height() + topWidget->height() + 2);
+    setFixedSize(maxWidth, codeEdit->height() + topWidget->height() + 2 * kBorderWidth);
+    update();
 }
 
 QString CodeShow::getSelectedText() const

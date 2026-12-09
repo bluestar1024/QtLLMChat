@@ -13,13 +13,14 @@ ThinkWidget::ThinkWidget(AppContext *appContext, const QString &text,
       appContext(appContext),
       text(text.trimmed()),
       sizeFinishFun(sizeFinishFun),
-      maxWidth(maxWidth - 10),
+      maxWidth(maxWidth - DpiUtil::scalePx(10, appContext->currentDpi())),
       // isLabel(true),
       isSetTextEnd(false),
       // isEmitSizeFinish(false),
       isSizeFinish(false),
       isPageLoaded(false),
-      invalidSizeCount(0)
+      invalidSizeCount(0),
+      viewportMismatchCount(0)
 {
     connect(this, &ThinkWidget::setSizeFinished, this->sizeFinishFun);
 
@@ -59,7 +60,8 @@ ThinkWidget::ThinkWidget(AppContext *appContext, const QString &text,
     // isLabel = true;
     mainHLayout = new QHBoxLayout(this);
     // mainHLayout->addWidget(label);
-    mainHLayout->setContentsMargins(5, 0, 5, 0);
+    mainHLayout->setContentsMargins(
+            DpiUtil::scaleMargins(QMargins(5, 0, 5, 0), appContext->currentDpi()));
     // setText(this->text);
 
     htmlText.clear();
@@ -77,7 +79,8 @@ ThinkWidget::ThinkWidget(AppContext *appContext, const QString &text,
         webEngineView->setFixedWidth(maxWidth);
     else {
         if (text.isEmpty())
-            webEngineView->setFixedSize(20, 66);
+            webEngineView->setFixedSize(
+                    DpiUtil::scaleSize(QSize(20, 66), appContext->currentDpi()));
         else
             webEngineView->setFixedWidth(initWidth);
     }
@@ -138,7 +141,8 @@ body,html{margin:0;padding:0;width:100%;height:100%;box-sizing:border-box;font-s
         // mainHLayout->removeWidget(label);
         // label->deleteLater();
         mainHLayout->addWidget(webEngineView);
-        setFixedSize(webEngineView->size() + QSize(10, 0));
+        setFixedSize(webEngineView->size()
+                             + QSize(DpiUtil::scalePx(10, appContext->currentDpi()), 0));
         emit setSizeFinished();
         // isLabel = false;
     }
@@ -184,7 +188,8 @@ void ThinkWidget::setText(const QString &text)
         webEngineView->setFixedWidth(maxWidth);
     else {
         if (text.isEmpty())
-            webEngineView->setFixedSize(20, 66);
+            webEngineView->setFixedSize(
+                    DpiUtil::scaleSize(QSize(20, 66), appContext->currentDpi()));
         else
             webEngineView->setFixedWidth(initWidth);
     }
@@ -243,7 +248,8 @@ body,html{margin:0;padding:0;width:100%;height:100%;box-sizing:border-box;font-s
         // mainHLayout->removeWidget(label);
         // label->deleteLater();
         mainHLayout->addWidget(webEngineView);
-        setFixedSize(webEngineView->size() + QSize(10, 0));
+        setFixedSize(webEngineView->size()
+                     + QSize(DpiUtil::scalePx(10, appContext->currentDpi()), 0));
         emit setSizeFinished();
         // isLabel = false;
     }
@@ -254,14 +260,18 @@ void ThinkWidget::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
 {
     if (lastDpi <= 0 || curDpi <= 0 || newMaxWidth <= 0)
         return;
+    // 取消刷新前排队中的量测：旧定时器可能在页面按新宽度重排前触发，
+    // 量到旧视口宽度并写回，导致宽度停留在旧屏尺寸
+    updateSizeTimer->stop();
+    viewportMismatchCount = 0;
     // 像素字号不随屏 DPI 自动变化：重设字体度量与页面内字号，否则跨屏拖动
     // 未释放鼠标前文本仍按旧屏字号渲染（与窗口/其他部件比例不符）
     const int pixelSize = appContext->windowFontPixelSize();
     font.setPixelSize(pixelSize);
     delete fontMetrics;
     fontMetrics = new QFontMetricsF(font);
-    // 最大宽度与创建时一致：外部传入值减 10（左右各 5 边距）
-    maxWidth = qMax(newMaxWidth - 10, 1);
+    // 最大宽度与创建时一致：外部传入值减左右边距（各 5，共 10，按新 DPI 换算）
+    maxWidth = qMax(newMaxWidth - DpiUtil::scalePx(10, curDpi), 1);
     webEngineView->setMaximumWidth(maxWidth);
     // 初始宽度按新字号重算（窄内容块），精确尺寸随后由量测回调回写
     const int initWidth = int(fontMetrics->horizontalAdvance(text));
@@ -272,7 +282,8 @@ void ThinkWidget::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
     // 高度经 144 基准归一后按新 DPI 换算（等价于新旧比例，但不会就已被
     // 取整的像素值反复乘比例而累积误差）
     webEngineView->setFixedHeight(DpiUtil::rescalePx(webEngineView->height(), lastDpi, curDpi, 1));
-    setFixedSize(webEngineView->width() + 10, webEngineView->height());
+    setFixedSize(webEngineView->width() + DpiUtil::scalePx(10, curDpi),
+                 webEngineView->height());
     // 只改页面内联字号（不重载页面）：行高与折行按新字号重排，避免整页重建
     if (webEngineView->page())
         webEngineView->page()->runJavaScript(
@@ -482,6 +493,11 @@ bool ThinkWidget::waitForValidSize()
     return false;
 }
 
+int ThinkWidget::scaledPx(int base) const
+{
+    return DpiUtil::scalePx(base, appContext->currentDpi());
+}
+
 void ThinkWidget::onUpdateSize()
 {
     // 页面正在加载/重建（setHtml 之后、文档就绪之前）时 documentElement 为 null，
@@ -494,7 +510,7 @@ function getPageSize(){
   var h=Math.max(html.clientHeight,html.scrollHeight,html.offsetHeight);
   var content=document.querySelector('.content');
   if(content){ w=content.offsetWidth; h=content.offsetHeight; }
-  return [w,h];
+  return [w,h,window.innerWidth];
 }
 getPageSize();
 )";
@@ -516,8 +532,25 @@ getPageSize();
             return;
         }
         QList<QVariant> list = res.toList();
-        if (list.size() != 2)
+        if (list.size() != 3)
             return;
+        // 页面视口尚未跟上控件宽度（重排未提交）：此刻量到的是旧视口下的
+        // 尺寸，等下一次 contentsSizeChanged / 定时器再量，避免写回旧宽度
+        if (list[2].toInt() != self->webEngineView->width()) {
+            // 限次等待重排提交；隐藏控件可能长期不同步，放弃本次量测并
+            // 保留字体度量给出的初始宽度（显示后视口变化会再触发量测）
+            if (++self->viewportMismatchCount < 30) {
+                self->updateSizeTimer->start(10);
+                return;
+            }
+            self->viewportMismatchCount = 0;
+            if (self->isSetTextEnd) {
+                self->isSetTextEnd = false;
+                self->isSizeFinish = true;
+            }
+            return;
+        }
+        self->viewportMismatchCount = 0;
         int w = list[0].toInt();
         int h = list[1].toInt();
         qDebug() << "WebEngineView get size:" << w << h << self.data();
@@ -542,7 +575,7 @@ getPageSize();
         //     qDebug() << "isHidden:" << webEngineView->isHidden();
         //     webEngineView->show();
         // }
-        self->setFixedSize(w + 10, h);
+        self->setFixedSize(w + DpiUtil::scalePx(10, self->appContext->currentDpi()), h);
         emit self->setSizeFinished();
         // isEmitSizeFinish = true;
         if (self->isSetTextEnd) {

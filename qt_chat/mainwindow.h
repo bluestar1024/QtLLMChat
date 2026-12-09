@@ -209,12 +209,16 @@ private:
     void refreshMessageWidgets(qreal fromDpi, qreal toDpi);
 
     // 用户消息 item 的右侧留白：用户消息 ImageLabel 右边缘与 chatShow 右边缘的距离，
-    // 同时也是 AI 消息达到最大宽度时右边缘的对齐基准
+    // 同时也是 AI 消息达到最大宽度时右边缘的对齐基准（144 基准值）
     static constexpr int itemRightMargin = 25;
-    // item 布局的上下留白
+    // item 布局的上下留白（144 基准值）
     static constexpr int itemVerticalMargin = 5;
-    // MessageWidget 最大宽度下限，避免窗口过窄时算出非正值
+    // MessageWidget 最大宽度下限，避免窗口过窄时算出非正值（144 基准值）
     static constexpr int minMessageWidgetMaxWidth = 300;
+    // 上述 144 基准常量按窗口当前 DPI 换算后的物理像素
+    int itemRightMarginPx() const;
+    int itemVerticalMarginPx() const;
+    int minMessageWidgetMaxWidthPx() const;
     // 空文本自动重新响应（AI 空回复自动重试）的最大次数上限
     static constexpr int maxEmptyRenewCount = 5;
 
