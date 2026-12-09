@@ -7,6 +7,12 @@
 #include <QtGui/QPalette>
 #include <QtGui/QTextOption>
 
+// 代码块四周的描边内衬：布局边距与代码区宽度必须由同一常量推导。
+// 布局边距固定为 1px（与 paintEvent 的 1px 描边一致）
+namespace {
+constexpr int kBorderWidth = 1;
+} // namespace
+
 CodeShow::CodeShow(AppContext *appContext, const QString &codeText, const QString &lexerName,
                    std::function<void()> sizeFinishFun, int maxWidth, QWidget *parent)
     : QWidget(parent),
@@ -113,18 +119,18 @@ void CodeShow::setupUI()
     topHLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(10, 0, 10, 0), dpi));
 
     qDebug() << "CodeShow setupUI ing6" << this;
-    codeEdit = new CodeEditor(appContext, maxWidth - DpiUtil::scalePx(2, dpi));
+    codeEdit = new CodeEditor(appContext, qMax(maxWidth - 2 * kBorderWidth, 1));
     qDebug() << "CodeShow setupUI ing9" << this;
     // lambda 捕获 QPointer 而非裸 this：CodeEditor 析构链中可能仍触发此连接
     // （CodeShow 的 disconnectAll 尚未执行），对象已销毁时必须安全跳过，
     // 否则会回调到已销毁的 MessageWidget（sizeFinishFun 捕获裸 this）导致悬空访问
     QPointer<CodeShow> self(this);
-    connect(codeEdit, &CodeEditor::setSizeFinished, [self, dpi]() {
+    connect(codeEdit, &CodeEditor::setSizeFinished, [self]() {
         if (!self)
             return;
         self->setFixedSize(self->maxWidth,
                            self->codeEdit->height() + self->topWidget->height()
-                                   + DpiUtil::scalePx(2, dpi));
+                                   + 2 * kBorderWidth);
         emit self->setSizeFinished();
     });
     qDebug() << "CodeShow setupUI ing91" << this;
@@ -134,7 +140,7 @@ void CodeShow::setupUI()
     QVBoxLayout *mainVLayout = new QVBoxLayout(this);
     mainVLayout->addWidget(topWidget);
     mainVLayout->addWidget(codeEdit);
-    mainVLayout->setContentsMargins(1, 1, 1, 1);
+    mainVLayout->setContentsMargins(kBorderWidth, kBorderWidth, kBorderWidth, kBorderWidth);
     mainVLayout->setSpacing(0);
 
     qDebug() << "CodeShow setupUI ing8" << this;
@@ -166,7 +172,7 @@ void CodeShow::setText(const QString &codeText, const QString &lexerName)
     this->codeText = codeText;
     this->lexerName = lexerName;
     codeEdit->highlightCode(codeText, lexerName);
-    codeEdit->setFixedWidth(qMax(maxWidth - DpiUtil::scalePx(2, appContext->currentDpi()), 1));
+    codeEdit->setFixedWidth(qMax(maxWidth - 2 * kBorderWidth, 1));
 }
 
 bool CodeShow::hasSelectedText() const
@@ -212,10 +218,9 @@ void CodeShow::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
         topLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(10, 0, 10, 0), curDpi));
     // 宽度与代码区宽度按新最大宽度设置（代码区宽 = 本控件宽 - 边框，与构造一致）
     maxWidth = newMaxWidth;
-    codeEdit->setFixedWidth(qMax(maxWidth - DpiUtil::scalePx(2, curDpi), 1));
+    codeEdit->setFixedWidth(qMax(maxWidth - 2 * kBorderWidth, 1));
     codeEdit->updateSize(curDpi, lastDpi);
-    setFixedSize(maxWidth, codeEdit->height() + topWidget->height()
-                                   + DpiUtil::scalePx(2, curDpi));
+    setFixedSize(maxWidth, codeEdit->height() + topWidget->height() + 2 * kBorderWidth);
     update();
 }
 
