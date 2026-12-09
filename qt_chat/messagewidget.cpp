@@ -49,6 +49,7 @@ MessageWidget::MessageWidget(AppContext *appContext, const QString &text,
       baseFunHLayoutMargins(5, 5, 5, 5),
       baseFunHLayoutSpacing(10),
       funSizeDpi(DpiUtil::kBaseDpi),
+      layoutDpi(appContext->currentDpi()),
       thinkButtonHaveCreated(false),
       thinkText(""),
       resultText(""),
@@ -67,13 +68,13 @@ MessageWidget::MessageWidget(AppContext *appContext, const QString &text,
     connect(this, &MessageWidget::setTexting, this->getSetTextingFun);
 
     imageLabel = new ImageLabel(this->appContext, isUser);
-    textWidget = new TextWidget(isUser);
+    textWidget = new TextWidget(isUser, layoutDpi);
     textLayout = new QVBoxLayout(textWidget);
     textLayout->setSpacing(0);
     if (this->isUser)
-        textLayout->setContentsMargins(5, 0, 5, 0);
+        textLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(5, 0, 5, 0), layoutDpi));
     else
-        textLayout->setContentsMargins(15, 5, 15, 5);
+        textLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(15, 5, 15, 5), layoutDpi));
 
     textBoxWidget = new TextBoxWidget();
     textBoxLayout = new QVBoxLayout(textBoxWidget);
@@ -83,11 +84,11 @@ MessageWidget::MessageWidget(AppContext *appContext, const QString &text,
     funWidget = new QWidget();
     qDebug() << "MessageWidget funWidget:" << funWidget;
     funHLayout = new QHBoxLayout(funWidget);
-    funHLayout->setContentsMargins(5, 5, 5, 5);
+    funHLayout->setContentsMargins(DpiUtil::scaleMargins(baseFunHLayoutMargins, layoutDpi));
     copyButton = new CopyButton(this->appContext, "复制");
     qDebug() << "this:" << this << "qobject_cast<MessageWidget *>(copyButton->parent()):"
              << qobject_cast<MessageWidget *>(copyButton->parent());
-    copyButton->setFixedSize(16, 16);
+    copyButton->setFixedSize(DpiUtil::scaleSize(baseCopyButtonSize, layoutDpi));
     copyImagesPath = this->appContext->imagesDir() + "/copy.png";
     copyHoverImagesPath = this->appContext->imagesDir() + "/copy_hover.png";
     copyButton->setStyleSheet(QString("QPushButton{ border-image:url(%1); }"
@@ -104,7 +105,7 @@ MessageWidget::MessageWidget(AppContext *appContext, const QString &text,
 
     if (!isUser) {
         renewResponseButton = new PushButton(this->appContext, "重新生成响应");
-        renewResponseButton->setFixedSize(16, 16);
+        renewResponseButton->setFixedSize(DpiUtil::scaleSize(baseRenewResponseButtonSize, layoutDpi));
         renewResponseImagesPath = this->appContext->imagesDir() + "/renewResponse.png";
         renewResponseHoverImagesPath = this->appContext->imagesDir() + "/renewResponse_hover.png";
         renewResponseButton->setStyleSheet(
@@ -114,12 +115,11 @@ MessageWidget::MessageWidget(AppContext *appContext, const QString &text,
         connect(renewResponseButton, &QPushButton::clicked, this->renewResponseFun);
         funHLayout->addWidget(renewResponseButton);
         renewResponseButton->hide();
-        funHLayout->setSpacing(10);
-        funWidget->setFixedSize(52, 26);
         renewResponseButtonIsRemove = false;
-    } else {
-        funWidget->setFixedSize(26, 26);
     }
+    funHLayout->setSpacing(DpiUtil::scalePx(baseFunHLayoutSpacing, layoutDpi, 0));
+    funWidget->setFixedSize(DpiUtil::scaleSize(baseFunWidgetSize, layoutDpi));
+    funSizeDpi = layoutDpi;
 
     checkTimer.setInterval(2);
 
@@ -138,7 +138,7 @@ MessageWidget::MessageWidget(AppContext *appContext, const QString &text,
     subVLayout2->setContentsMargins(0, 0, 0, 0);
     mainHLayout = new QHBoxLayout(this);
     mainHLayout->setContentsMargins(0, 0, 0, 0);
-    mainHLayout->setSpacing(5);
+    mainHLayout->setSpacing(px(5));
     if (isUser) {
         // mainHLayout->addWidget(textBoxWidget);
         // mainHLayout->addWidget(imageLabel);
@@ -152,7 +152,7 @@ MessageWidget::MessageWidget(AppContext *appContext, const QString &text,
     }
     mainHLayout->addLayout(subVLayout1);
     mainHLayout->addLayout(subVLayout2);
-    setFixedSize(qMin(imageLabel->width() + textBoxWidget->width() + 5, this->maxWidth),
+    setFixedSize(qMin(imageLabel->width() + textBoxWidget->width() + px(5), this->maxWidth),
                  qMax(imageLabel->height(), textBoxWidget->height()));
     // emit resizeFinished(this);
     // 构造渲染完成，若有待执行的重建，将在事件循环空闲时执行
@@ -172,7 +172,7 @@ void MessageWidget::buildUserUi()
                 if (self)
                     self->onSizeFinished();
             },
-            executeNextFun, maxWidth - imageLabel->width() - 15);
+            executeNextFun, maxWidth - imageLabel->width() - px(15));
     // connect(textShow, &TextShow::executeNext, this->executeNextFun);
     // connect(textShow, &ThinkWidget::setSizeFinished, this, &MessageWidget::onSizeFinished);
     // if (textShow->getIsEmitSizeFinish()) {
@@ -180,7 +180,7 @@ void MessageWidget::buildUserUi()
     //     emit textShow->setSizeFinished();
     // }
     textLayout->addWidget(textShow);
-    textWidget->setFixedSize(textShow->width() + 10, textShow->height());
+    textWidget->setFixedSize(textShow->width() + px(10), textShow->height());
     textBoxLayout->addWidget(textWidget);
     textBoxLayout->addWidget(funWidget);
     textBoxWidget->setFixedSize(qMax(textWidget->width(), funWidget->width()),
@@ -209,9 +209,10 @@ void MessageWidget::buildAiUiImpl()
         return;
     parseThinkAndResult(text, thinkText, resultText, thinkTextIsRecvEnd);
     qDebug() << "parseThinkAndResult:" << thinkText << "and" << resultText << this;
-    thinkBackWidget = new ThinkBackWidget(this);
+    thinkBackWidget = new ThinkBackWidget(layoutDpi, this);
     thinkBackVLayout = new QVBoxLayout(thinkBackWidget);
-    thinkBackVLayout->setContentsMargins(30, 0, 15, 0);
+    thinkBackVLayout->setContentsMargins(
+            DpiUtil::scaleMargins(QMargins(30, 0, 15, 0), layoutDpi));
     thinkBackVLayout->setSpacing(0);
 
     if (!thinkText.isEmpty() && !QString("</think>").contains(thinkText)) {
@@ -240,7 +241,7 @@ void MessageWidget::buildAiUiImpl()
                     },
                     // 缩进围栏代码块：CodeShow 宽度缩窄 indent*8，加缩进容器后
                     // 总宽与顶格代码块一致（CodeShow 宽 = 容器宽 - 缩进宽）
-                    maxWidth - imageLabel->width() - 80 - codeBlock.indent * 8, this);
+                    maxWidth - imageLabel->width() - px(80) - px(codeBlock.indent * 8), this);
             qDebug() << "new CodeShow";
             codeShow->hide();
             qDebug() << "hide CodeShow";
@@ -261,7 +262,7 @@ void MessageWidget::buildAiUiImpl()
                             if (thinkTextSelf)
                                 thinkTextSelf->onSizeFinished();
                         },
-                        maxWidth - imageLabel->width() - 80, this));
+                        maxWidth - imageLabel->width() - px(80), this));
                 // connect(thinkTextShowList.last(), &ThinkWidget::setSizeFinished, this,
                 //         &MessageWidget::onSizeFinished);
                 // if (thinkTextShowList.last()->getIsEmitSizeFinish()) {
@@ -366,7 +367,7 @@ void MessageWidget::buildAiUiImpl()
                             resultCodeSelf->onSizeFinished();
                     },
                     // 缩进围栏代码块：CodeShow 宽度缩窄 indent*8（宽 = 容器宽 - 缩进宽）
-                    maxWidth - imageLabel->width() - 35 - codeBlock.indent * 8, this);
+                    maxWidth - imageLabel->width() - px(35) - px(codeBlock.indent * 8), this);
             codeShow->hide();
             codeShow->connectCodeCopyButtonClick(copyFun);
             resultCodeShowList.append(codeShow);
@@ -382,7 +383,7 @@ void MessageWidget::buildAiUiImpl()
                             if (resultTextSelf)
                                 resultTextSelf->onSizeFinished();
                         },
-                        nullptr, maxWidth - imageLabel->width() - 35, this));
+                        nullptr, maxWidth - imageLabel->width() - px(35), this));
                 // connect(resultTextShowList.last(), &ThinkWidget::setSizeFinished, this,
                 //         &MessageWidget::onSizeFinished);
                 // if (resultTextShowList.last()->getIsEmitSizeFinish()) {
@@ -460,7 +461,7 @@ void MessageWidget::buildAiUiImpl()
     }
 
     adjustAiTextWidgetSize();
-    loadingWidget = new LoadingWidget();
+    loadingWidget = new LoadingWidget(appContext);
     textBoxLayout->addWidget(textWidget);
     textBoxLayout->addWidget(loadingWidget);
     textBoxWidget->setFixedSize(qMax(textWidget->width(), loadingWidget->width()),
@@ -519,7 +520,7 @@ QWidget *MessageWidget::createCodeShowHost(CodeShow *codeShow, int indent)
     QWidget *host = new QWidget(this);
     host->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     QHBoxLayout *hostLayout = new QHBoxLayout(host);
-    hostLayout->setContentsMargins(indent * 8, 0, 0, 0);
+    hostLayout->setContentsMargins(px(indent * 8), 0, 0, 0);
     hostLayout->setSpacing(0);
     hostLayout->addWidget(codeShow);
     return host;
@@ -555,7 +556,7 @@ void MessageWidget::setSize()
         qDebug() << "MessageWidget setSize ing0" << this;
         if (!textShow)
             return;
-        textWidget->setFixedSize(textShow->width() + 10, textShow->height());
+        textWidget->setFixedSize(textShow->width() + px(10), textShow->height());
         textBoxWidget->setFixedSize(qMax(textWidget->width(), funWidget->width()),
                                     textWidget->height() + funWidget->height());
     } else {
@@ -570,7 +571,7 @@ void MessageWidget::setSize()
         qDebug() << "textBoxWidget:" << textBoxWidget->width() << textBoxWidget->height();
     }
     qDebug() << "MessageWidget setSize ing2" << this;
-    setFixedSize(qMin(imageLabel->width() + textBoxWidget->width() + 5, maxWidth),
+    setFixedSize(qMin(imageLabel->width() + textBoxWidget->width() + px(5), maxWidth),
                  qMax(imageLabel->height(), textBoxWidget->height()));
     qDebug() << "MessageWidget size:" << this->width() << this->height();
     qDebug() << "MessageWidget setSize end" << this;
@@ -595,7 +596,7 @@ void MessageWidget::adjustAiTextWidgetSize()
         qDebug() << "thinkCodeShowList:" << thinkBackWidth << thinkBackHeight;
     }
     if (!thinkTextShowList.isEmpty() || !thinkCodeShowList.isEmpty()) {
-        thinkBackWidth += 45;
+        thinkBackWidth += px(45);
         thinkBackWidget->setFixedSize(thinkBackWidth, thinkBackHeight);
         qDebug() << "!List.isEmpty:" << thinkBackWidth << thinkBackHeight;
     }
@@ -630,7 +631,8 @@ void MessageWidget::adjustAiTextWidgetSize()
         }
     }
 
-    textWidget->setFixedSize(qMax(thinkWidth, resultWidth) + 30, thinkHeight + resultHeight + 10);
+    textWidget->setFixedSize(qMax(thinkWidth, resultWidth) + px(30),
+                             thinkHeight + resultHeight + px(10));
     qDebug() << "textWidget:" << textWidget->width() << textWidget->height();
 }
 
@@ -731,6 +733,11 @@ bool MessageWidget::getIsRemoveloadingWidget()
     return loadingWidgetIsRemove;
 }
 
+int MessageWidget::px(int base) const
+{
+    return DpiUtil::scalePx(base, layoutDpi);
+}
+
 void MessageWidget::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
 {
     // 跨 DPI 屏拖动尚未释放鼠标时：完整重建被推迟到释放后（重建耗时，会阻塞
@@ -738,30 +745,58 @@ void MessageWidget::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
     if (renderingAborted || lastDpi <= 0 || curDpi <= 0 || newMaxWidth <= 0)
         return;
     const int oldMaxWidth = maxWidth;
+    // 子控件尺寸当前所处的 DPI。不能用调用方传入的 lastDpi 反推：一次跨屏
+    // 过渡中本方法会被重复调用（拖拽拦截路径直接刷新一次，0ms 合并刷新再
+    // 执行一次），第二次时子控件已按新 DPI 换算过；若仍按 lastDpi 折算，
+    // 反推出的偏移量会再次乘比例，ThinkBack/代码块等宽度逐次缩小，消息
+    // 右边缘随之左移（144 DPI 实测 ThinkBackWidget 与消息右边缘间隙由
+    // 51px 增至 75px、AI 消息宽度由 745px 降至 710px，与用户消息右边缘错位）
+    const qreal childrenDpi = layoutDpi > 0 ? layoutDpi : lastDpi;
     maxWidth = newMaxWidth;
+    // 布局常量（头像、边距、间距、内衬）同步换到新 DPI：跨屏释放不重建控件，
+    // 只走本轻量刷新路径，必须在这里一并更新
+    layoutDpi = curDpi;
+    imageLabel->updateDpi(curDpi);
+    if (!isUser && loadingWidget && !loadingWidgetIsRemove)
+        loadingWidget->updateDpi(curDpi);
+    textWidget->setDpi(curDpi);
+    if (thinkBackWidget) {
+        thinkBackWidget->setDpi(curDpi);
+        thinkBackVLayout->setContentsMargins(
+                DpiUtil::scaleMargins(QMargins(30, 0, 15, 0), layoutDpi));
+    }
+    if (isUser)
+        textLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(5, 0, 5, 0), layoutDpi));
+    else
+        textLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(15, 5, 15, 5), layoutDpi));
+    mainHLayout->setSpacing(px(5));
     // 子控件创建时的宽度 = 当时的 maxWidth - 偏移量（头像宽 + 固定间隙 + 代码
     // 缩进等）；偏移量由“旧 maxWidth - 子控件自身当前最大宽度”反推，刷新后
     // 的宽度与重建结果一致，不必在各处重复维护宽度常量
+    // ThinkWidget 内部会再减去左右边距（10，按其当前所处 DPI 换算），
+    // 反推时用 childrenDpi 还原该值；偏移量本身是 childrenDpi 下的物理像素，
+    // 按 childrenDpi → curDpi 归一后再换算，避免轻量刷新后的可用宽度与重建结果
+    // 不一致，也避免同一过渡中重复调用时偏移量被反复放大
     auto textBlockMaxWidth = [&](ThinkWidget *w) {
-        const int offset = oldMaxWidth - (w->getMaxWidth() + 10);
-        return qMax(newMaxWidth - offset, 1);
+        const int offset = oldMaxWidth - (w->getMaxWidth() + DpiUtil::scalePx(10, childrenDpi));
+        return qMax(newMaxWidth - DpiUtil::rescalePx(offset, childrenDpi, curDpi, 0), 1);
     };
     auto codeBlockMaxWidth = [&](CodeShow *w) {
         const int offset = oldMaxWidth - w->getMaxWidth();
-        return qMax(newMaxWidth - offset, 1);
+        return qMax(newMaxWidth - DpiUtil::rescalePx(offset, childrenDpi, curDpi, 0), 1);
     };
     if (isUser) {
         if (textShow)
-            textShow->updateSize(curDpi, lastDpi, textBlockMaxWidth(textShow));
+            textShow->updateSize(curDpi, childrenDpi, textBlockMaxWidth(textShow));
     } else {
         for (auto *thinkWidget : thinkTextShowList)
-            thinkWidget->updateSize(curDpi, lastDpi, textBlockMaxWidth(thinkWidget));
+            thinkWidget->updateSize(curDpi, childrenDpi, textBlockMaxWidth(thinkWidget));
         for (auto *textShow : resultTextShowList)
-            textShow->updateSize(curDpi, lastDpi, textBlockMaxWidth(textShow));
+            textShow->updateSize(curDpi, childrenDpi, textBlockMaxWidth(textShow));
         for (auto *codeShow : thinkCodeShowList)
-            codeShow->updateSize(curDpi, lastDpi, codeBlockMaxWidth(codeShow));
+            codeShow->updateSize(curDpi, childrenDpi, codeBlockMaxWidth(codeShow));
         for (auto *codeShow : resultCodeShowList)
-            codeShow->updateSize(curDpi, lastDpi, codeBlockMaxWidth(codeShow));
+            codeShow->updateSize(curDpi, childrenDpi, codeBlockMaxWidth(codeShow));
         // 嵌套代码块的缩进容器：缩进空白按比例缩放，容器宽度随代码块同步
         auto updateCodeHosts = [&](const QList<CodeShow *> &codeShows,
                                    const QList<QWidget *> &hosts) {
@@ -772,9 +807,9 @@ void MessageWidget::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
                     continue;
                 QHBoxLayout *hostLayout = qobject_cast<QHBoxLayout *>(host->layout());
                 const int indent = hostLayout ? hostLayout->contentsMargins().left() : 0;
-                // 缩进值经 144 基准归一后再按新 DPI 换算（等价于新旧比例，
-                // 但不会就已被取整的像素值反复乘比例而累积误差）
-                const int newIndent = DpiUtil::rescalePx(indent, lastDpi, curDpi, 0);
+                // 缩进值从子控件实际所处的 DPI（childrenDpi）换算到新 DPI：
+                // 同一过渡中重复调用时不会就已被换算过的值再乘一次比例
+                const int newIndent = DpiUtil::rescalePx(indent, childrenDpi, curDpi, 0);
                 if (hostLayout)
                     hostLayout->setContentsMargins(newIndent, 0, 0, 0);
                 host->setFixedWidth(codeShows.at(i)->width() + newIndent);
@@ -803,6 +838,7 @@ void MessageWidget::updateFunWidgetSize(qreal curDpi, qreal initDpi)
     copyButton->setFixedSize(copySize);
     funHLayout->setContentsMargins(DpiUtil::scaleMargins(baseFunHLayoutMargins, curDpi));
     const QSize funWidgetSize = DpiUtil::scaleSize(baseFunWidgetSize, curDpi);
+    funHLayout->setSpacing(DpiUtil::scalePx(baseFunHLayoutSpacing, curDpi, 0));
     if (isUser) {
         funWidget->setFixedSize(funWidgetSize);
         textBoxWidget->setFixedSize(qMax(textWidget->width(), funWidget->width()),
@@ -811,7 +847,6 @@ void MessageWidget::updateFunWidgetSize(qreal curDpi, qreal initDpi)
         if (!renewResponseButtonIsRemove) {
             renewResponseButton->setFixedSize(
                     DpiUtil::scaleSize(baseRenewResponseButtonSize, curDpi));
-            funHLayout->setSpacing(DpiUtil::scalePx(baseFunHLayoutSpacing, curDpi, 0));
         }
         funWidget->setFixedSize(funWidgetSize);
         if (!loadingWidgetIsRemove)
@@ -819,7 +854,7 @@ void MessageWidget::updateFunWidgetSize(qreal curDpi, qreal initDpi)
         textBoxWidget->setFixedSize(qMax(textWidget->width(), funWidget->width()),
                                     textWidget->height() + funWidget->height());
     }
-    setFixedSize(qMin(imageLabel->width() + textBoxWidget->width() + 5, maxWidth),
+    setFixedSize(qMin(imageLabel->width() + textBoxWidget->width() + px(5), maxWidth),
                  qMax(imageLabel->height(), textBoxWidget->height()));
     funSizeDpi = curDpi;
 }
@@ -978,7 +1013,7 @@ void MessageWidget::setTextImpl(const QString &text)
                             if (thinkCodeSelf)
                                 thinkCodeSelf->onSizeFinished();
                         },
-                        maxWidth - imageLabel->width() - 80 - thinkCodeBlocks[i].indent * 8,
+                        maxWidth - imageLabel->width() - px(80) - px(thinkCodeBlocks[i].indent * 8),
                         this);
                 codeShow->hide();
                 codeShow->connectCodeCopyButtonClick(copyFun);
@@ -1009,7 +1044,7 @@ void MessageWidget::setTextImpl(const QString &text)
                                 if (thinkTextSelf)
                                     thinkTextSelf->onSizeFinished();
                             },
-                            maxWidth - imageLabel->width() - 80, this);
+                            maxWidth - imageLabel->width() - px(80), this);
                     // thinkWidget->setVisible(thinkIsExpand);
                     thinkTextShowList.append(thinkWidget);
                     // connect(thinkWidget, &ThinkWidget::setSizeFinished, this,
@@ -1261,7 +1296,7 @@ void MessageWidget::setTextImpl(const QString &text)
                             if (resultCodeSelf)
                                 resultCodeSelf->onSizeFinished();
                         },
-                        maxWidth - imageLabel->width() - 35 - resultCodeBlocks[i].indent * 8,
+                        maxWidth - imageLabel->width() - px(35) - px(resultCodeBlocks[i].indent * 8),
                         this);
                 codeShow->hide();
                 qDebug() << "MessageWidget setText ing4" << this;
@@ -1289,7 +1324,7 @@ void MessageWidget::setTextImpl(const QString &text)
                                 if (resultTextSelf)
                                     resultTextSelf->onSizeFinished();
                             },
-                            nullptr, maxWidth - imageLabel->width() - 35, this));
+                            nullptr, maxWidth - imageLabel->width() - px(35), this));
                     // connect(resultTextShowList.last(), &ThinkWidget::setSizeFinished, this,
                     //         &MessageWidget::onSizeFinished);
                     // if (resultTextShowList.last()->getIsEmitSizeFinish()) {
@@ -1509,7 +1544,7 @@ void MessageWidget::removeLoadingWidget()
     textBoxLayout->setSpacing(0);
     textBoxWidget->setFixedSize(qMax(textWidget->width(), funWidget->width()),
                                 textWidget->height() + funWidget->height());
-    setFixedSize(qMin(imageLabel->width() + textBoxWidget->width() + 5, maxWidth),
+    setFixedSize(qMin(imageLabel->width() + textBoxWidget->width() + px(5), maxWidth),
                  qMax(imageLabel->height(), textBoxWidget->height()));
 }
 

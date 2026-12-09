@@ -235,6 +235,17 @@ void AppContext::setTitleFontPixelSize(int size)
     titleFontPixelSize_ = size;
 }
 
+qreal AppContext::currentDpi() const
+{
+    return currentDpi_;
+}
+
+void AppContext::setCurrentDpi(qreal dpi)
+{
+    if (dpi > 0)
+        currentDpi_ = dpi;
+}
+
 int AppContext::buttonFontPointSize() const
 {
     return buttonFontPointSize_;

@@ -156,6 +156,11 @@ private:
     int baseFunHLayoutSpacing;
     // 上述基准当前对应的 DPI（构造时为 144）
     qreal funSizeDpi;
+    // 本控件内部布局常量的当前 DPI：构造时取 AppContext 的当前屏 DPI，
+    // 轻量刷新（updateSize）时更新；所有 144 基准像素常量按它绝对换算
+    qreal layoutDpi;
+    // 144 基准像素 → 当前 layoutDpi 下的物理像素（最小值 1）
+    int px(int base) const;
 
     bool thinkButtonHaveCreated;
     QString thinkText;

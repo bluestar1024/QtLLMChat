@@ -1,11 +1,21 @@
 #include "textwidget.h"
+#include "dpiutil.h"
 
-TextWidget::TextWidget(bool isUser, QWidget *parent) : QWidget{ parent }, isUser(isUser)
+TextWidget::TextWidget(bool isUser, qreal dpi, QWidget *parent)
+    : QWidget{ parent }, isUser(isUser), dpi(dpi)
 {
     setMouseTracking(true);
 }
 
 TextWidget::~TextWidget() { }
+
+void TextWidget::setDpi(qreal dpi)
+{
+    if (dpi > 0 && !qFuzzyCompare(dpi, this->dpi)) {
+        this->dpi = dpi;
+        update();
+    }
+}
 
 void TextWidget::paintEvent(QPaintEvent *)
 {
@@ -13,7 +23,8 @@ void TextWidget::paintEvent(QPaintEvent *)
     painter.setRenderHint(QPainter::Antialiasing);
     QPainterPath path;
     const QRect r = rect();
-    path.addRoundedRect(r.x(), r.y(), r.width(), r.height(), 13, 13);
+    const int radius = DpiUtil::scalePx(13, dpi);
+    path.addRoundedRect(r.x(), r.y(), r.width(), r.height(), radius, radius);
 
     QBrush brush(Qt::SolidPattern);
     if (isUser)

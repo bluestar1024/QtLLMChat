@@ -66,7 +66,12 @@ protected:
     // 输出中未闭合的 "**" 解析后无 HTML 输出）高度恒为 0，限次后按当前
     // 尺寸收敛，避免渲染等待循环永远等不到 isSizeFinish 而卡死
     int invalidSizeCount;
+    // 页面视口宽度与控件宽度未同步时的等待次数（跨 DPI 轻量刷新后重排
+    // 尚未提交）：限次后放弃本次量测，避免隐藏控件下无限轮询
+    int viewportMismatchCount;
     bool waitForValidSize();
+    // 144 基准像素 → 当前屏 DPI 下的物理像素（供子类按当前 DPI 换算布局常量）
+    int scaledPx(int base) const;
 
 signals:
     void setSizeFinished();

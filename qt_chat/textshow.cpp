@@ -77,7 +77,7 @@ getPageSize();
         //     qDebug() << "isHidden:" << webEngineView->isHidden();
         //     webEngineView->show();
         // }
-        self->setFixedSize(w + 10, h);
+        self->setFixedSize(w + self->scaledPx(10), h);
         emit self->setSizeFinished();
         // isEmitSizeFinish = true;
         if (self->isSetTextEnd) {

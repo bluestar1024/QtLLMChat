@@ -1755,6 +1755,9 @@ void MainWindow::scheduleDpiSettleCheck()
 void MainWindow::applyScreenDpiChange(int newDpi)
 {
     qDebug() << "applyScreenDpiChange newDpi" << newDpi << "curDpi" << curDpi;
+    // 当前 DPI 写入 AppContext：此后构造的消息控件按新 DPI 换算 144 基准常量
+    // （同 DPI 提前返回时也写入，保证首次显示时与窗口实际所在屏一致）
+    appContext->setCurrentDpi(newDpi);
     if (newDpi == curDpi)
         return;
     lastDpi = curDpi;
@@ -2190,17 +2193,17 @@ void MainWindow::chatRecordsUiAnimationMove(const QVariant &value)
                     // itemWidget->setFixedSize(w, h);
                     itemLayout->setContentsMargins(
                             itemWidget->width() - rect.x() - chatRecordsWidget->width()
-                                    - messageWidget->width() - itemRightMargin,
-                            itemVerticalMargin,
-                            itemRightMargin + rect.x() + chatRecordsWidget->width(),
-                            itemVerticalMargin);
+                                    - messageWidget->width() - itemRightMarginPx(),
+                            itemVerticalMarginPx(),
+                            itemRightMarginPx() + rect.x() + chatRecordsWidget->width(),
+                            itemVerticalMarginPx());
                 } else {
                     const int w = chatShow->width();
-                    const int h = messageWidget->height() + 10;
+                    const int h = messageWidget->height() + DpiUtil::scalePx(10, curDpi);
                     itemWidget->setFixedSize(w, h);
                     itemLayout->setContentsMargins(
-                            itemWidget->width() - messageWidget->width() - itemRightMargin,
-                            itemVerticalMargin, itemRightMargin, itemVerticalMargin);
+                            itemWidget->width() - messageWidget->width() - itemRightMarginPx(),
+                            itemVerticalMarginPx(), itemRightMarginPx(), itemVerticalMarginPx());
                 }
             }
         }
@@ -2233,6 +2236,21 @@ int MainWindow::chatShowWidth(bool recordsExpanded) const
     return contentWidth - left - right;
 }
 
+int MainWindow::itemRightMarginPx() const
+{
+    return DpiUtil::scalePx(itemRightMargin, curDpi);
+}
+
+int MainWindow::itemVerticalMarginPx() const
+{
+    return DpiUtil::scalePx(itemVerticalMargin, curDpi);
+}
+
+int MainWindow::minMessageWidgetMaxWidthPx() const
+{
+    return DpiUtil::scalePx(minMessageWidgetMaxWidth, curDpi);
+}
+
 int MainWindow::messageWidgetMaxWidth() const
 {
     // 最大宽度与聊天记录部件的展开状态无关（否则展开前后创建的 MessageWidget
@@ -2242,9 +2260,11 @@ int MainWindow::messageWidgetMaxWidth() const
     //    其右边缘（左边距 0 + 最大宽度）正好落在 chatShow 宽度 - itemRightMargin 处，
     //    与用户消息 ImageLabel 的右边缘在垂直方向上对齐，
     //    因此展开/收起只需调整 itemRecvHLayout 的边距，MessageWidget 不用重建
-    const int maxWidth = qMin(chatShowWidth(false) * 2 / 3, chatShowWidth(true) - itemRightMargin);
-    qDebug() << "minMessageWidgetMaxWidth:" << minMessageWidgetMaxWidth << "maxWidth:" << maxWidth;
-    return qMax(minMessageWidgetMaxWidth, maxWidth);
+    const int maxWidth =
+            qMin(chatShowWidth(false) * 2 / 3, chatShowWidth(true) - itemRightMarginPx());
+    qDebug() << "minMessageWidgetMaxWidth:" << minMessageWidgetMaxWidthPx()
+             << "maxWidth:" << maxWidth;
+    return qMax(minMessageWidgetMaxWidthPx(), maxWidth);
 }
 
 void MainWindow::updateItemLayout(QWidget *itemWidget, MessageWidget *messageWidget,
@@ -2253,7 +2273,7 @@ void MainWindow::updateItemLayout(QWidget *itemWidget, MessageWidget *messageWid
     if (!itemWidget || !messageWidget)
         return;
     const int w = chatShow->width();
-    const int h = messageWidget->height() + 10;
+    const int h = messageWidget->height() + DpiUtil::scalePx(10, curDpi);
     qDebug() << "updateItemLayout" << itemWidget << "msg:" << messageWidget << "w:" << w
              << "h:" << h;
     itemWidget->setFixedSize(w, h);
@@ -2261,14 +2281,15 @@ void MainWindow::updateItemLayout(QWidget *itemWidget, MessageWidget *messageWid
         if (messageWidget->getIsUser())
             // 用户消息右对齐：ImageLabel 右边缘固定在 chatShow 宽度 - itemRightMargin 处
             itemLayout->setContentsMargins(itemWidget->width() - messageWidget->width()
-                                                   - itemRightMargin,
-                                           itemVerticalMargin, itemRightMargin, itemVerticalMargin);
+                                                   - itemRightMarginPx(),
+                                           itemVerticalMarginPx(), itemRightMarginPx(),
+                                           itemVerticalMarginPx());
         else
             // AI 消息左边距恒为 0：达到最大宽度时右边缘与用户消息 ImageLabel 右边缘对齐，
             // 未达到最大宽度时同样使用该边距公式（不强制右对齐）
-            itemLayout->setContentsMargins(0, itemVerticalMargin,
+            itemLayout->setContentsMargins(0, itemVerticalMarginPx(),
                                            itemWidget->width() - messageWidget->width(),
-                                           itemVerticalMargin);
+                                           itemVerticalMarginPx());
     }
     if (item)
         item->setSizeHint(QSize(w, h));
@@ -2297,6 +2318,9 @@ void MainWindow::messageWidgetUpdateSize(qreal curDpi, qreal lastDpi)
     // 字号与宽度显示，与窗口及其他部件比例不符；这里只重设字体与尺寸
     if (lastDpi <= 0 || curDpi <= 0 || messageWidgetList.isEmpty())
         return;
+    // 轻量刷新按 curDpi 更新各控件内部常量，同步写入 AppContext，
+    // 供子控件异步量测回调（onUpdateSize）按同一 DPI 换算
+    appContext->setCurrentDpi(curDpi);
     const int maxWidth = messageWidgetMaxWidth();
     for (auto *messageWidget : messageWidgetList) {
         if (messageWidget)
@@ -2949,9 +2973,11 @@ void MainWindow::generateCurChatRecord(bool lastIsToggle, bool useThinkExpandLis
         itemHLayout = new QHBoxLayout();
         itemHLayout->addWidget(messageWidget);
         itemWidget->setLayout(itemHLayout);
-        itemWidget->setFixedSize(chatShow->width(), messageWidget->height() + 10);
+        itemWidget->setFixedSize(chatShow->width(),
+                                 messageWidget->height() + DpiUtil::scalePx(10, curDpi));
         item = new QListWidgetItem(chatShow);
-        item->setSizeHint(QSize(chatShow->width(), messageWidget->height() + 10));
+        item->setSizeHint(QSize(chatShow->width(),
+                                messageWidget->height() + DpiUtil::scalePx(10, curDpi)));
         chatShow->setItemWidget(item, itemWidget);
         updateItemLayout(itemWidget, messageWidget, item);
 
