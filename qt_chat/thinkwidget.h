@@ -21,6 +21,7 @@
 
 class AppContext;
 class WebEngineView;
+class QShowEvent;
 
 class ThinkWidget : public QWidget
 {
@@ -50,6 +51,10 @@ public:
     // 重设字体与页面内像素字号、按新最大宽度重设初始宽度，随后由内容量测
     // 回调按新字号回写精确尺寸（否则未释放前文本仍按旧屏字号显示）
     void updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth);
+    // 隐藏/最小化/关屏期间跨 DPI 轻量刷新时页面视口可能长期不同步，量测被
+    // 放弃后保留的是粗略换算尺寸；重新显示时再触发一次量测，避免停留在
+    // 错误尺寸（75.txt：首个 thinkWidget 文本不显示）
+    void showEvent(QShowEvent *event) override;
 
 protected:
     WebEngineView *webEngineView;
