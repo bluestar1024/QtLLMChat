@@ -148,6 +148,38 @@ private:
     // 此时窗口几何由系统布局决定，DPI 缩放链不得按比例 resize 覆盖
     bool isSnappedToScreenEdge() const;
     bool isWindowMaximized() const;
+    // ---- 睡眠唤醒/关屏再开屏的窗口还原 ----
+    // 睡眠/关屏前记录窗口位置、尺寸、DPI 与所在屏身份；原屏回来后：
+    //   - 睡眠唤醒：唤醒瞬间原屏不在则立即把窗口移回主屏（屏内相对位置
+    //     不变，越界夹回主屏可用区域）；原屏在唤醒后 5 秒（拓扑稳定时长）
+    //     内回来才还原，超时保持主屏现状
+    //   - 关屏再开屏：原屏何时回来都还原
+    // 事件来源：WM_POWERBROADCAST 的 PBT_APMSUSPEND/PBT_APMRESUME* 与
+    // GUID_CONSOLE_DISPLAY_STATE（显示器电源开/关）通知
+    void capturePowerRestoreSnapshot(bool suspend);
+    void tryRestoreAfterPowerEvent();
+    void restorePowerSnapshot();
+    void clearPowerRestoreSnapshot();
+    // 按名称/序列号/几何+DPI 在当前屏列表中查找快照对应的原屏（唤醒瞬间 EDID
+    // 可能读不到、名称退化，单个判据都不可靠）
+    QScreen *findPowerRestoreScreen() const;
+    // 按窗口实际所在显示器的 DPI（GetDpiForWindow）校正缩放状态：
+    // 睡眠唤醒超时不还原位置/尺寸后，防止窗口停在旧坐标而 Qt 仍按临时屏
+    // DPI 记账，导致原屏回来时物理尺寸放大（1.5 倍）
+    void reconcileDpiWithActualMonitor();
+    // 睡眠唤醒（PBT_APMRESUME* 或心跳检测到睡眠时间跳变）：把快照升级为睡眠
+    // 场景，从此刻起算还原稳定时长，并立即尝试还原
+    void onSuspendWakeObserved(const char *source);
+    // 以“此刻 + 还原稳定时长”重设还原截止线（取较晚者）：显示器上电/会话解锁
+    // 才是用户真正回来的时刻，自动唤醒可能比它早十几秒（71.txt）
+    void extendRestoreDeadline(const char *reason);
+    // 唤醒后安全网：超过稳定时长仍未见到原屏且窗口悬在原屏坐标时移回主屏，
+    // 避免窗口永久不可见（最小化窗口不抢占）
+    void scheduleSuspendSafetyNet();
+    // 睡眠唤醒且原屏未回来：窗口若仍停在原屏坐标（睡眠期间系统只改了屏归属
+    // 没挪坐标），将其移回主屏——屏内相对位置不变，越界部分夹回主屏可用
+    // 区域，再按主屏 DPI 缩放（物理尺寸几乎不变）
+    void relocateAfterSuspendWake();
     // void regionDivision();
     // void UiStretch();
     // void UiDrag(QPoint globalPos);
@@ -280,11 +312,76 @@ private:
     // bool isScreenMax;
     // bool isScreenHalf;
     // QRect lastNormalGeometry;
+    // 最近一次普通（非最大化/非贴边/非最小化）状态下的窗口几何与 DPI：
+    // 最大化时记录快照用（Qt normalGeometry 在无边框窗口上带 DWM 边框偏移）
+    QRect lastNormalGeometry;
+    qreal lastNormalDpi = 0;
+    void rememberNormalGeometry();
     // DPI 缩放的物理尺寸基准（见 dpiScaledSize）：只在用户主动改变窗口尺寸时
     // 更新；系统在 DPI 切换过渡期临时缩放窗口、DPI 缩放链内部的 resize 都
     // 不更新，保证多次跨屏拖动 / 系统缩放设置变化后尺寸不漂移
     QSize baseWindowSize;
     qreal baseWindowDpi;
+    // 睡眠唤醒/关屏再开屏前的窗口现场：窗口几何/DPI/尺寸基准 + 原屏身份
+    // （名称/序列号/几何+DPI）。suspend 为 true 表示睡眠场景（带还原截止时刻），
+    // 为 false 表示关屏场景（原屏何时回来都还原）
+    struct PowerRestoreSnapshot {
+        bool valid = false;
+        bool suspend = false;
+        qint64 deadlineMs = 0;
+        // 唤醒后是否已把窗口按“原屏未回来”的规则定位到主屏（moveWindowToPrimary）。
+        // 超时判定据此区分“窗口已被主屏接管”和“窗口从未离开原屏坐标”：
+        // 系统在原屏回来时可能先把窗口拉回原坐标，几何判断不可靠
+        bool relocated = false;
+        // 快照时窗口处于最大化：windowGeometry 记录的是普通（还原）几何，
+        // 还原/定位几何后再重新最大化
+        bool maximized = false;
+        QRect windowGeometry;
+        qreal windowDpi = 0;
+        QSize windowBaseSize;
+        qreal windowBaseDpi = 0;
+        QString screenName;
+        QString screenSerial;
+        QRect screenGeometry;
+        int screenDpi = 0;
+    };
+    PowerRestoreSnapshot powerRestore;
+    // 按名称/序列号/几何+DPI 在屏列表中查找快照对应的屏（唤醒瞬间 EDID 可能
+    // 读不到、名称退化，单个判据都不可靠）
+    static QScreen *findScreenForSnapshot(const PowerRestoreSnapshot &snapshot);
+    // 按快照把窗口定位到主屏（屏内相对位置不变、夹取、主屏 DPI 缩放）。
+    // 最小化时先改写 WINDOWPLACEMENT 恢复位置，否则系统恢复窗口会按最小化
+    // 前的位置覆盖移动结果
+    void moveWindowToPrimary(const PowerRestoreSnapshot &snapshot, const char *reason);
+    // 睡眠超时后原屏回来：系统可能延迟（本机实测约 1 秒，不确定）按旧位置把
+    // 窗口拉回原屏。跳过还原后进入看守期：窗口一旦落入原屏即按唤醒规则移回
+    // 主屏；用户开始拖动窗口（意图放置）或到期即撤销
+    struct KeepOffScreenGuard {
+        bool active = false;
+        qint64 expireMs = 0;
+        PowerRestoreSnapshot snapshot;
+    };
+    KeepOffScreenGuard keepOffGuard;
+    void enforceKeepOffScreen();
+    // RegisterPowerSettingNotification（GUID_CONSOLE_DISPLAY_STATE）注册句柄
+    void *powerNotifyHandle = nullptr;
+    // RegisterSuspendResumeNotification 注册句柄：Modern Standby 下 PBT_APM*
+    // 广播不一定送达，注册后由系统直接投递睡眠/唤醒通知
+    void *suspendResumeHandle = nullptr;
+    // 会话解锁通知（wtsapi32.dll 动态加载）：锁屏时真正“回来”发生在解锁
+    // 之后，解锁时刻也作为唤醒锚点（与显示器上电取较晚者）
+    void *wtsApiModule = nullptr;
+    void *wtsRegisterFn = nullptr;
+    void *wtsUnregisterFn = nullptr;
+    void *wtsHwnd = nullptr;
+    bool wtsRegistered = false;
+    // 显示器当前是否处于断电/关屏状态（GUID_CONSOLE_DISPLAY_STATE=0）
+    bool displayOffState = false;
+    // 最近一次用户输入（鼠标/键盘）时刻：区分系统误最大化和用户主动最大化
+    qint64 lastUserInputTick = 0;
+    // 睡眠心跳（测试用，验证后移除）：PBT 唤醒通知可能缺失或迟到，用 1 秒
+    // 定时器记录墙钟时间，间隔超过 6 秒判定发生睡眠，作为唤醒时刻的兜底
+    qint64 suspendHeartbeatWallMs = 0;
     // chatInput 的高度基准（按 144 DPI 屏的像素高度，即“物理高度基准”）：
     // splitter 在窗口 resize 时保持既有比例分配，低 DPI 屏上 chatInputWidget
     // 不会按 sizeHint 自行缩小，需在 DPI 变化时据此重新分配 pane 高度；

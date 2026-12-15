@@ -4,8 +4,17 @@
 
 #include <QDebug>
 #include <QPointer>
+#include <QShowEvent>
+#include <QTime>
 
 #include <cmath>
+
+// 诊断时间戳（测试用，排查后移除）：75.txt 中电源事件有墙钟时间戳，
+// ThinkWidget 日志需要同一时间基准才能判断量测是否在电源操作期间被放弃
+static QString thinkLogTime()
+{
+    return QTime::currentTime().toString("HH:mm:ss.zzz");
+}
 
 ThinkWidget::ThinkWidget(AppContext *appContext, const QString &text,
                          std::function<void()> sizeFinishFun, int maxWidth, QWidget *parent)
@@ -179,6 +188,7 @@ void ThinkWidget::setText(const QString &text)
     //     setFixedSize(label->size() + QSize(10, 0));
     // }
 
+    qDebug() << thinkLogTime() << "ThinkWidget setText len" << text.size() << this;
     this->text = text.trimmed();
     htmlText.clear();
     fullHtmlText.clear();
@@ -267,6 +277,9 @@ void ThinkWidget::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
     // 像素字号不随屏 DPI 自动变化：重设字体度量与页面内字号，否则跨屏拖动
     // 未释放鼠标前文本仍按旧屏字号渲染（与窗口/其他部件比例不符）
     const int pixelSize = appContext->windowFontPixelSize();
+    qDebug() << thinkLogTime() << "ThinkWidget updateSize" << curDpi << lastDpi
+             << "newMaxWidth" << newMaxWidth << "view" << webEngineView->size()
+             << "hidden" << isHidden() << this;
     font.setPixelSize(pixelSize);
     delete fontMetrics;
     fontMetrics = new QFontMetricsF(font);
@@ -455,11 +468,25 @@ QString ThinkWidget::getText()
 //     qDebug() << fullHtmlText;
 // }
 
+void ThinkWidget::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    // 隐藏期间（最小化/关屏/折叠）跨过 DPI 轻量刷新时，页面视口未同步会让
+    // 量测被放弃，控件停留在粗略换算尺寸；重新显示后补一次量测
+    if (!text.isEmpty() && isPageLoaded) {
+        qDebug() << thinkLogTime() << "ThinkWidget showEvent re-measure" << this;
+        viewportMismatchCount = 0;
+        invalidSizeCount = 0;
+        updateSizeTimer->start(20);
+    }
+}
+
 void ThinkWidget::onPageLoadFinished(bool success)
 {
     if (success)
         webEngineView->page()->runJavaScript("document.body.style.overflowY='hidden';");
-    qDebug() << "onPageLoadFinished" << success << webEngineView->page()->contentsSize() << this;
+    qDebug() << thinkLogTime() << "onPageLoadFinished" << success
+             << webEngineView->page()->contentsSize() << this;
     // 加载流程已结束（无论成败）：此后若仍量不到正尺寸，视为内容为空而非未就绪
     isPageLoaded = true;
     invalidSizeCount = 0;
@@ -489,6 +516,7 @@ bool ThinkWidget::waitForValidSize()
         updateSizeTimer->start(10);
         return true;
     }
+    qDebug() << thinkLogTime() << "ThinkWidget measure give up: invalid size" << this;
     invalidSizeCount = 0;
     return false;
 }
@@ -543,6 +571,10 @@ getPageSize();
                 self->updateSizeTimer->start(10);
                 return;
             }
+            qDebug() << thinkLogTime() << "ThinkWidget measure give up: viewport mismatch"
+                     << "innerWidth" << list[2].toInt() << "viewWidth" << self->webEngineView->width()
+                     << "hidden" << self->isHidden() << "minimized" << self->window()->isMinimized()
+                     << self;
             self->viewportMismatchCount = 0;
             if (self->isSetTextEnd) {
                 self->isSetTextEnd = false;
@@ -553,7 +585,7 @@ getPageSize();
         self->viewportMismatchCount = 0;
         int w = list[0].toInt();
         int h = list[1].toInt();
-        qDebug() << "WebEngineView get size:" << w << h << self.data();
+        qDebug() << thinkLogTime() << "WebEngineView get size:" << w << h << self.data();
         if (w <= 0 || h <= 0) {
             if (self->waitForValidSize())
                 return;

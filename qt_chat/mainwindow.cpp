@@ -2,6 +2,7 @@
 #include "dpiutil.h"
 
 #include <cmath>
+#include <cstring>
 
 #include <QtWebEngineCore/QWebEngineProfile>
 #include <QtQuickWidgets/QQuickWidget>
@@ -9,9 +10,37 @@
 #include <QtGui/QGuiApplication>
 #include <QtGui/QFont>
 #include <QDebug>
+#include <QDateTime>
+#include <QTime>
 #include <QPointer>
 
 namespace {
+// 电源/拓扑链路日志时间戳（测试诊断用，验证后移除）：Qt Creator 控制台
+// 没有时间戳，判定显示器识别延迟与处理延迟需要墙钟对照
+QString powerLogTime()
+{
+    return QTime::currentTime().toString("HH:mm:ss.zzz");
+}
+
+// 当前屏列表的简短描述（测试诊断用）：区分“系统未上报”和“已上报但识别不出”
+QString screenListText()
+{
+    QStringList parts;
+    const QList<QScreen *> allScreens = QGuiApplication::screens();
+    for (const QScreen *s : allScreens) {
+        if (!s)
+            continue;
+        parts << QString("%1[%2 %3,%4 %5x%6@%7]")
+                     .arg(s->name(), s->serialNumber())
+                     .arg(s->geometry().x())
+                     .arg(s->geometry().y())
+                     .arg(s->geometry().width())
+                     .arg(s->geometry().height())
+                     .arg(qRound(s->logicalDotsPerInch()));
+    }
+    return parts.join(", ");
+}
+
 // 本窗口内的布局尺寸均以 144 DPI 基准（DpiUtil::kBaseDpi）在代码中给定，
 // 其它 DPI 按基准 × dpi / 144 换算：
 //   - 窗口初始尺寸与最小拖动尺寸（WM_GETMINMAXINFO）
@@ -29,6 +58,20 @@ const QMargins kBaseChatInputMargins(20, 0, 20, 20);
 // 其位置的其余组成（标题栏 / 功能栏 / 聊天显示区高度）由各部件自身的 DPI 缩放链
 // 给出，只有这里是代码中的固定像素，需同样以 144 基准换算
 constexpr int kBaseFloatingLabelGap = 10;
+// 睡眠唤醒后允许还原原屏的时长（显示拓扑稳定时长）：唤醒瞬间副屏可能尚未
+// 完成上电/EDID 枚举而不在拓扑中，Qt 会把窗口移到主屏并按主屏 DPI 缩放；
+// 在此窗口内原屏重新出现则还原，超出则维持按当前屏 DPI 缩放的结果。
+// 关屏再开屏场景不使用该时限（用户可能过很久才重新打开显示器）。
+// 实测显示器上电到系统报告加入拓扑可达 5 秒以上（69.txt：用户 5 秒内开启
+// 副屏仍被判超时），10 秒覆盖常见的上电/枚举延迟
+constexpr qint64 kTopologySettleMs = 10000;
+#ifdef Q_OS_WIN
+// GUID_CONSOLE_DISPLAY_STATE：显示器电源状态（Data: 0 关、1 开、2 变暗）。
+// SDK 仅在 winnt.h 中 DEFINE_GUID、依赖 uuid.lib 导出，这里用本地字面量
+// 避免额外的链接依赖
+const GUID kConsoleDisplayStateGuid = { 0x6fe69556, 0x704a, 0x47a0,
+                                        { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+#endif
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
@@ -252,13 +295,51 @@ MainWindow::MainWindow(QWidget *parent)
     // 拓扑变化时重建（详见 refreshScreenList）
     refreshScreenList();
     if (QGuiApplication *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
-        connect(guiApp, &QGuiApplication::screenAdded, this,
-                [this](QScreen *) { refreshScreenList(); });
-        connect(guiApp, &QGuiApplication::screenRemoved, this,
-                [this](QScreen *) { refreshScreenList(); });
+        connect(guiApp, &QGuiApplication::screenAdded, this, [this](QScreen *added) {
+            const bool matched = powerRestore.valid && added
+                    && findScreenForSnapshot(powerRestore) == added;
+            qDebug() << powerLogTime() << "screenAdded" << (added ? added->name() : QString())
+                     << "matched original screen" << matched << "screens:" << screenListText();
+            refreshScreenList();
+            // 睡眠唤醒/关屏再开屏：原屏重新接入（screenAdded）后按快照还原。
+            // 延迟到本轮拓扑处理结束再移动窗口，避免在 Qt 屏管理回调中重排窗口
+            QTimer::singleShot(0, this, &MainWindow::tryRestoreAfterPowerEvent);
+            // 不还原的场景（睡眠超时）也要按实际显示器 DPI 校正缩放
+            QTimer::singleShot(600, this, &MainWindow::reconcileDpiWithActualMonitor);
+        });
+        connect(guiApp, &QGuiApplication::screenRemoved, this, [this](QScreen *removed) {
+            qDebug() << powerLogTime() << "screenRemoved"
+                     << (removed ? removed->name() : QString()) << "screens:" << screenListText();
+            refreshScreenList();
+        });
         connect(guiApp, &QGuiApplication::primaryScreenChanged, this,
-                [this](QScreen *) { refreshScreenList(); });
+                [this](QScreen *primary) {
+            qDebug() << powerLogTime() << "primaryScreenChanged"
+                     << (primary ? primary->name() : QString()) << "screens:" << screenListText();
+            refreshScreenList();
+        });
     }
+    // 睡眠心跳（测试用，验证后移除）：PBT 唤醒通知可能缺失或迟到，用
+    // 500ms 定时器记录墙钟时间，间隔明显超过周期即判定机器睡眠过，以心跳
+    // 恢复时刻作为唤醒时刻。阈值放宽到 2.5 秒以覆盖几秒的短睡眠（实测 67.txt
+    // 睡眠约 5 秒，6 秒阈值漏检导致按关屏语义还原到原屏）；睡眠必然先关屏，
+    // 只在关屏状态或快照待处理时判定，显示开启时的 UI 卡顿不误判
+    suspendHeartbeatWallMs = QDateTime::currentMSecsSinceEpoch();
+    auto *suspendHeartbeat = new QTimer(this);
+    suspendHeartbeat->setInterval(500);
+    connect(suspendHeartbeat, &QTimer::timeout, this, [this]() {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const qint64 gap = now - suspendHeartbeatWallMs;
+        suspendHeartbeatWallMs = now;
+        if (gap > 2500) {
+            qDebug() << powerLogTime() << "suspend wake detected by heartbeat, gap ms" << gap
+                     << "display off state" << displayOffState << "snapshot"
+                     << powerRestore.valid;
+            if (displayOffState || powerRestore.valid)
+                onSuspendWakeObserved("heartbeat");
+        }
+    });
+    suspendHeartbeat->start();
 
     widgetSizeDict["MainWindow"] = DpiUtil::toBaseSize(size(), curDpi);
     // 最小尺寸直接以基准值记录：构造时按基准像素设置，不按构造屏 DPI 折算
@@ -291,6 +372,25 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+#ifdef Q_OS_WIN
+    if (powerNotifyHandle) {
+        UnregisterPowerSettingNotification(static_cast<HPOWERNOTIFY>(powerNotifyHandle));
+        powerNotifyHandle = nullptr;
+    }
+    if (suspendResumeHandle) {
+        UnregisterSuspendResumeNotification(static_cast<HPOWERNOTIFY>(suspendResumeHandle));
+        suspendResumeHandle = nullptr;
+    }
+    if (wtsRegistered && wtsUnregisterFn && wtsHwnd) {
+        typedef BOOL(WINAPI * WtsUnregisterFn)(HWND);
+        reinterpret_cast<WtsUnregisterFn>(wtsUnregisterFn)(static_cast<HWND>(wtsHwnd));
+        wtsRegistered = false;
+    }
+    if (wtsApiModule) {
+        FreeLibrary(static_cast<HMODULE>(wtsApiModule));
+        wtsApiModule = nullptr;
+    }
+#endif
     // 渲染等待空闲回调捕获了 this：窗口销毁前注销，避免 AppContext 后续调用悬空
     if (appContext)
         appContext->setRenderWaitIdleCallback(nullptr);
@@ -615,6 +715,44 @@ void MainWindow::showEvent(QShowEvent *event)
     applyDWMShadow();
     // 首次显示后确认窗口样式：显示路径上 Qt 可能重算样式丢失边缘拉伸位
     ensureFrameStyle("showEvent");
+    // 显示器电源状态通知（GUID_CONSOLE_DISPLAY_STATE）只投递给注册过的窗口；
+    // 睡眠唤醒/关屏再开屏的还原依赖它记录关屏时刻的窗口现场
+    if (!powerNotifyHandle) {
+        HWND hwnd = nativeHandle();
+        if (!hwnd)
+            hwnd = reinterpret_cast<HWND>(winId());
+        if (hwnd) {
+            powerNotifyHandle = RegisterPowerSettingNotification(
+                    hwnd, &kConsoleDisplayStateGuid, DEVICE_NOTIFY_WINDOW_HANDLE);
+            qDebug() << "power notification registered" << powerNotifyHandle;
+            // 睡眠/唤醒通知：Modern Standby 机器上 PBT_APMSUSPEND/RESUME 广播
+            // 不一定会送达（实测缺失），注册后由系统直接投递到本窗口
+            suspendResumeHandle = RegisterSuspendResumeNotification(
+                    hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
+            qDebug() << "suspend resume notification registered" << suspendResumeHandle;
+            // 会话解锁通知（WM_WTSSESSION_CHANGE / WTS_SESSION_UNLOCK）：锁屏
+            // 时用户真正回来发生在解锁之后，解锁也作为唤醒锚点。动态加载
+            // wtsapi32 避免改动工程链接配置
+            if (!wtsApiModule) {
+                HMODULE mod = LoadLibraryA("wtsapi32.dll");
+                if (mod) {
+                    wtsApiModule = mod;
+                    wtsRegisterFn = reinterpret_cast<void *>(
+                            GetProcAddress(mod, "WTSRegisterSessionNotification"));
+                    wtsUnregisterFn = reinterpret_cast<void *>(
+                            GetProcAddress(mod, "WTSUnRegisterSessionNotification"));
+                    if (wtsRegisterFn) {
+                        typedef BOOL(WINAPI * WtsRegisterFn)(HWND, DWORD);
+                        const BOOL ok = reinterpret_cast<WtsRegisterFn>(wtsRegisterFn)(
+                                hwnd, 0 /* NOTIFY_FOR_THIS_SESSION */);
+                        wtsRegistered = (ok != FALSE);
+                        wtsHwnd = hwnd;
+                        qDebug() << "session notification registered" << ok;
+                    }
+                }
+            }
+        }
+    }
 #endif
 }
 
@@ -635,6 +773,23 @@ void MainWindow::changeEvent(QEvent *event)
             qDebug() << "最大化";
             titleWidget->maxButtonToggleIcon(false);
             QTimer::singleShot(10, this, [this]() { applyDWMShadow(); });
+            // 唤醒/拓扑重算期间系统会按记住的窗口状态把普通窗口重新最大化
+            // （73.txt：普通窗口睡眠，唤醒后约 0.3 秒变 2560x1528 最大化）。
+            // 有待还原快照（非最大化）、近期无用户输入且非拖动中是系统误动作，
+            // 立即撤销并回到快照应有的位置/尺寸
+            if (powerRestore.valid && !powerRestore.maximized && !isSizeMoveDrag
+                && qint64(GetTickCount64()) - lastUserInputTick > 1500) {
+                qDebug() << powerLogTime() << "spurious maximize during power restore, revert";
+                QTimer::singleShot(0, this, [this]() {
+                    if (!powerRestore.valid || powerRestore.maximized || isSizeMoveDrag)
+                        return;
+                    if (!(windowState() & Qt::WindowMaximized))
+                        return;
+                    setWindowState(windowState() & ~Qt::WindowMaximized);
+                    if (powerRestore.suspend)
+                        relocateAfterSuspendWake();
+                });
+            }
             // } else if ((newState & Qt::WindowNoState) && (oldState & Qt::WindowMaximized)) {
         } else if ((oldState & Qt::WindowMaximized) && !(newState & Qt::WindowMaximized)) {
             qDebug() << "从最大化恢复正常";
@@ -658,6 +813,21 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
 
     MSG *msg = static_cast<MSG *>(message);
     HWND hwnd = msg->hwnd;
+
+    // 记录近期用户输入：唤醒/拓扑重算期间系统可能按记住的状态把普通窗口
+    // 重新最大化（73.txt），无用户输入配合才能判定为系统误动作并撤销
+    switch (msg->message) {
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONDBLCLK:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+        lastUserInputTick = qint64(GetTickCount64());
+        break;
+    default:
+        break;
+    }
 
     switch (msg->message) {
     case WM_NCLBUTTONDOWN: {
@@ -881,8 +1051,14 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
             mmi->ptMaxSize.x = maxW;
             mmi->ptMaxSize.y = maxH;
         }
-        mmi->ptMinTrackSize.x = DpiUtil::scalePx(kBaseWindowMinWidth, int(GetDpiForWindow(hwnd)));
-        mmi->ptMinTrackSize.y = DpiUtil::scalePx(kBaseWindowMinHeight, int(GetDpiForWindow(hwnd)));
+        // WM_GETMINMAXINFO 在系统把窗口挪到目标显示器之前送出，GetDpiForWindow
+        // 可能仍报告旧显示器 DPI（还原瞬间实测 144 而目标屏为 96）：若按旧 DPI
+        // 设最小轨道，还原请求的 800x533 会被 1100x795（733x530 按 144 DPI 放大）
+        // 钳掉。curDpi 是应用当前的缩放状态，取两者较小值，DPI 过渡期间不抬高
+        // 最小尺寸
+        const int minDpi = qMin(int(GetDpiForWindow(hwnd)), qRound(curDpi));
+        mmi->ptMinTrackSize.x = DpiUtil::scalePx(kBaseWindowMinWidth, minDpi);
+        mmi->ptMinTrackSize.y = DpiUtil::scalePx(kBaseWindowMinHeight, minDpi);
         *result = 0;
         return true;
     }
@@ -899,6 +1075,17 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
         break;
     }
 
+    case WM_WINDOWPOSCHANGING: {
+        // 测试诊断：看守期内记录系统对窗口的移动请求（定位延迟拉回原屏的来源）
+        WINDOWPOS *wp = reinterpret_cast<WINDOWPOS *>(msg->lParam);
+        if (keepOffGuard.active && wp && !(wp->flags & SWP_NOMOVE)) {
+            qDebug() << powerLogTime() << "WM_WINDOWPOSCHANGING guard pos" << QPoint(wp->x, wp->y)
+                     << "size" << QSize(wp->cx, wp->cy) << "flags"
+                     << QString::number(wp->flags, 16);
+        }
+        break;
+    }
+
     case WM_ENTERSIZEMOVE: {
         // 拖动标题栏移动或调整大小开始：记录窗口尺寸，供 WM_MOVING/WM_EXITSIZEMOVE
         // 区分“仅移动”与“调整大小”（仅移动不应触发聊天记录重建）；同时记录
@@ -908,6 +1095,11 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
         pendingDragDpi = 0;
         dpiDragHandled = false;
         userResizeDuringDrag = false;
+        // 用户开始拖动/拉伸：把窗口放到哪块屏由用户决定，撤销超时看守
+        if (keepOffGuard.active) {
+            keepOffGuard.active = false;
+            qDebug() << powerLogTime() << "WM_ENTERSIZEMOVE, keep off guard canceled";
+        }
         // 用户开始拖动/拉伸窗口：只在窗口尺寸与其所在屏 DPI 一致（或基准尚未
         // 建立）时，才把当前尺寸作为 DPI 物理尺寸基准。系统在缩放设置变更的
         // 拓扑重算中会临时把窗口改成与基准不成比例的尺寸（过渡帧），最大化/
@@ -1065,6 +1257,61 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
                 baseWindowDpi = curDpi;
             }
         }
+        // 待还原的快照不因用户拖拽而取消：拖拽期间 tryRestore 不动作，释放后补做
+        QTimer::singleShot(0, this, &MainWindow::tryRestoreAfterPowerEvent);
+        break;
+    }
+
+    case WM_POWERBROADCAST: {
+        // 睡眠/唤醒与显示器电源开/关：Qt 平台层不把这些转交给窗口（PBT_APM*
+        // 虽投递给所有顶层窗口，但 PBT_POWERSETTINGCHANGE 只投递给注册了对应
+        // GUID 的窗口），这里自行处理
+        if (msg->wParam == PBT_APMSUSPEND) {
+            qDebug() << powerLogTime() << "power event suspend";
+            capturePowerRestoreSnapshot(true);
+        } else if (msg->wParam == PBT_APMRESUMEAUTOMATIC
+                   || msg->wParam == PBT_APMRESUMESUSPEND) {
+            qDebug() << powerLogTime() << "power event resume"
+                     << (msg->wParam == PBT_APMRESUMEAUTOMATIC ? "automatic" : "suspend")
+                     << (powerRestore.valid ? "snapshot" : "no snapshot");
+            onSuspendWakeObserved(msg->wParam == PBT_APMRESUMEAUTOMATIC
+                                          ? "PBT_APMRESUMEAUTOMATIC"
+                                          : "PBT_APMRESUMESUSPEND");
+        } else if (msg->wParam == PBT_POWERSETTINGCHANGE) {
+            const POWERBROADCAST_SETTING *setting =
+                    reinterpret_cast<const POWERBROADCAST_SETTING *>(msg->lParam);
+            if (setting && setting->DataLength >= sizeof(DWORD)
+                && IsEqualGUID(setting->PowerSetting, kConsoleDisplayStateGuid)) {
+                DWORD state = 0;
+                memcpy(&state, setting->Data, sizeof(state));
+                qDebug() << powerLogTime() << "power display state" << state;
+                displayOffState = (state == 0);
+                if (state == 0) {
+                    // 显示器断电：拓扑与窗口尚未变化，先记录现场
+                    capturePowerRestoreSnapshot(false);
+                } else if (state == 1) {
+                    // 显示器上电才是用户感知的“回来”时刻：Modern Standby 的
+                    // 自动唤醒（PBT resume）可能比用户返回早十几秒（71.txt
+                    // 实测 17 秒），截止线若从自动唤醒起算会在用户回来前过期。
+                    // 以较晚者重新起算，保证“醒来后几秒内开启副屏”仍还原
+                    extendRestoreDeadline("power display on");
+                    // 显示器上电：原屏可能已经回来
+                    QTimer::singleShot(0, this, &MainWindow::tryRestoreAfterPowerEvent);
+                    // 不还原的场景（睡眠超时）也要按实际显示器 DPI 校正缩放
+                    QTimer::singleShot(600, this, &MainWindow::reconcileDpiWithActualMonitor);
+                }
+            }
+        }
+        break;
+    }
+
+    case 0x02B1: { // WM_WTSSESSION_CHANGE
+        // WTS_SESSION_UNLOCK：锁屏时用户真正“回来”发生在解锁之后，
+        // 解锁时刻同样作为唤醒锚点重新起算还原稳定时长
+        if (msg->wParam == 0x8) {
+            qDebug() << powerLogTime() << "session unlock";
+            extendRestoreDeadline("session unlock");
+        }
         break;
     }
 
@@ -1204,6 +1451,16 @@ void MainWindow::cancelPendingNativeResize()
 //     }
 // }
 
+void MainWindow::rememberNormalGeometry()
+{
+#ifdef Q_OS_WIN
+    if (!isVisible() || isMinimized() || isWindowMaximized() || isSnappedToScreenEdge())
+        return;
+    lastNormalGeometry = geometry();
+    lastNormalDpi = curDpi;
+#endif
+}
+
 void MainWindow::moveEvent(QMoveEvent *event)
 {
     curScreen = screen();
@@ -1217,6 +1474,9 @@ void MainWindow::moveEvent(QMoveEvent *event)
         screenChanged = true;
     }
     QMainWindow::moveEvent(event);
+    rememberNormalGeometry();
+    // 系统在拓扑变化后可能延迟把窗口挪到原屏：看守期内随时纠正
+    enforceKeepOffScreen();
 }
 
 void MainWindow::onScreenChanged(QScreen *newScreen)
@@ -1752,6 +2012,474 @@ void MainWindow::scheduleDpiSettleCheck()
     });
 }
 
+void MainWindow::capturePowerRestoreSnapshot(bool suspend)
+{
+#ifdef Q_OS_WIN
+    // 已过还原时限的睡眠快照先作废：新的电源事件属于新的周期，不能沿用旧现场
+    if (powerRestore.valid && powerRestore.suspend && powerRestore.deadlineMs > 0
+        && qint64(GetTickCount64()) > powerRestore.deadlineMs) {
+        clearPowerRestoreSnapshot();
+    }
+    if (powerRestore.valid) {
+        // 睡眠语义不覆盖：先到的关屏快照升级为睡眠，截止时间在唤醒时才开始计
+        if (suspend) {
+            powerRestore.suspend = true;
+            return;
+        }
+        // 新一轮关屏：上一轮未产生任何位移（窗口仍是旧现场）时用当前状态刷新；
+        // 窗口已被系统移走说明旧现场才是要还原的目标，保留
+        if (powerRestore.suspend
+            || isMinimized()
+            || geometry() != powerRestore.windowGeometry
+            || qRound(curDpi) != qRound(powerRestore.windowDpi)) {
+            return;
+        }
+        clearPowerRestoreSnapshot();
+    }
+    // 贴边 Snap/最小化时几何由系统布局决定，不记录可还原快照；最大化窗口
+    // 记录其普通几何并标记 maximized，还原/定位几何后重新最大化（72.txt：
+    // 最大化在副屏时睡眠，唤醒后完全走了系统默认放置，没回到副屏）
+    if (!isVisible() || isMinimized())
+        return;
+    const bool maximized = isWindowMaximized();
+    if (!maximized && isSnappedToScreenEdge())
+        return;
+    const QScreen *s = screen();
+    if (!s)
+        return;
+    QRect snapGeometry = geometry();
+    if (maximized) {
+        // 优先用最近一次普通状态下的几何：Qt normalGeometry 在无边框窗口上
+        // 带 DWM 边框偏移（实测 800x533 → 784x517 且偏 8px）
+        QRect normal = lastNormalGeometry;
+        if (normal.isValid() && normal.width() > 0 && normal.height() > 0) {
+            if (lastNormalDpi > 0 && qRound(lastNormalDpi) != qRound(curDpi)) {
+                const qreal ratio = curDpi / lastNormalDpi;
+                normal.setSize(QSize(qRound(normal.width() * ratio),
+                                     qRound(normal.height() * ratio)));
+            }
+            snapGeometry = normal;
+        } else {
+            const QRect qnormal = normalGeometry();
+            if (qnormal.isValid() && qnormal.width() > 0 && qnormal.height() > 0)
+                snapGeometry = qnormal;
+        }
+    }
+    powerRestore.valid = true;
+    powerRestore.suspend = suspend;
+    powerRestore.deadlineMs = 0;
+    powerRestore.relocated = false;
+    powerRestore.maximized = maximized;
+    powerRestore.windowGeometry = snapGeometry;
+    powerRestore.windowDpi = curDpi;
+    powerRestore.windowBaseSize = baseWindowSize;
+    powerRestore.windowBaseDpi = baseWindowDpi;
+    powerRestore.screenName = s->name();
+    powerRestore.screenSerial = s->serialNumber();
+    powerRestore.screenGeometry = s->geometry();
+    powerRestore.screenDpi = qRound(s->logicalDotsPerInch());
+    qDebug() << powerLogTime() << "power restore snapshot" << (suspend ? "suspend" : "displayOff")
+             << powerRestore.windowGeometry << "dpi" << powerRestore.windowDpi << "maximized"
+             << powerRestore.maximized << "screen" << powerRestore.screenName
+             << powerRestore.screenGeometry << "screenDpi" << powerRestore.screenDpi;
+#else
+    Q_UNUSED(suspend);
+#endif
+}
+
+QScreen *MainWindow::findPowerRestoreScreen() const
+{
+    if (!powerRestore.valid)
+        return nullptr;
+    return findScreenForSnapshot(powerRestore);
+}
+
+QScreen *MainWindow::findScreenForSnapshot(const PowerRestoreSnapshot &snapshot)
+{
+    const QList<QScreen *> allScreens = QGuiApplication::screens();
+    for (QScreen *s : allScreens) {
+        if (!s)
+            continue;
+        // 唤醒瞬间 EDID/SetupAPI 可能读不到，name 会从友好名退化为设备名，
+        // 单个判据都不可靠：名称、序列号、几何+DPI 任一相同即认定为原屏
+        if (!snapshot.screenName.isEmpty()
+            && s->name().compare(snapshot.screenName, Qt::CaseInsensitive) == 0)
+            return s;
+        if (!snapshot.screenSerial.isEmpty()
+            && s->serialNumber() == snapshot.screenSerial)
+            return s;
+        if (snapshot.screenGeometry.isValid()
+            && s->geometry() == snapshot.screenGeometry
+            && qRound(s->logicalDotsPerInch()) == snapshot.screenDpi)
+            return s;
+    }
+    return nullptr;
+}
+
+void MainWindow::tryRestoreAfterPowerEvent()
+{
+#ifdef Q_OS_WIN
+    if (!powerRestore.valid)
+        return;
+    // 拖拽模态循环中不动作（还原链会 resize 窗口），WM_EXITSIZEMOVE 结束后补做
+    if (isSizeMoveDrag)
+        return;
+    QScreen *restoreScreen = findPowerRestoreScreen();
+    qDebug() << powerLogTime() << "try restore after power event, screen found"
+             << (restoreScreen != nullptr) << "relocated" << powerRestore.relocated << "remaining ms"
+             << (powerRestore.deadlineMs > 0
+                         ? powerRestore.deadlineMs - qint64(GetTickCount64())
+                         : qint64(0))
+             << "win" << geometry() << "curDpi" << curDpi;
+    if (!restoreScreen) {
+        // 睡眠唤醒时原屏未回来：唤醒瞬间就要把窗口从原屏坐标移回主屏，
+        // 超时后原屏再回来也不动它（保持主屏现状）
+        if (powerRestore.suspend)
+            relocateAfterSuspendWake();
+        return;
+    }
+    if (powerRestore.suspend && powerRestore.deadlineMs > 0
+        && qint64(GetTickCount64()) > powerRestore.deadlineMs) {
+        // “超时不还原”的前提是唤醒时窗口已被定位到主屏。若窗口从未被定位
+        // （唤醒时原屏名义存在、随后才离线，窗口始终停在原屏坐标），不还原
+        // 只会留下一个桌面外不可见的窗口：显示器上电/枚举较慢时检测时刻
+        // 晚于截止线，仍按原样还原（68.txt）。不能用几何判断——系统在原屏
+        // 回来时可能先把窗口拉回原坐标
+        if (powerRestore.relocated) {
+            // 睡眠唤醒：原屏在稳定时长之外才回来，不还原，维持按当前屏 DPI 缩放的结果
+            qDebug() << powerLogTime()
+                     << "power restore skipped: original screen back after settle window, late ms"
+                     << (qint64(GetTickCount64()) - powerRestore.deadlineMs);
+            const PowerRestoreSnapshot snapshot = powerRestore;
+            clearPowerRestoreSnapshot();
+            // 唤醒时窗口已移回主屏，但系统恢复原屏上被记下的窗口位置时可能延迟
+            // （本机实测到跳过还原约 1 秒后才把窗口拉回原屏）：进入看守期，窗口
+            // 一旦落入原屏范围就按唤醒规则移回主屏（见 enforceKeepOffScreen）
+            keepOffGuard.active = true;
+            keepOffGuard.expireMs = qint64(GetTickCount64()) + 10000;
+            keepOffGuard.snapshot = snapshot;
+            enforceKeepOffScreen();
+            // 唤醒瞬间 Qt 已把窗口名义上切到临时屏并按 144 放大，但窗口实际可能仍
+            // 停在原屏坐标上；不还原后必须按窗口实际所在显示器的 DPI 校正缩放，
+            // 否则原屏回来时物理尺寸放大 1.5 倍。系统移动窗口可能滞后，校准两次
+            QTimer::singleShot(600, this, &MainWindow::reconcileDpiWithActualMonitor);
+            QTimer::singleShot(2500, this, &MainWindow::reconcileDpiWithActualMonitor);
+            return;
+        }
+        qDebug() << powerLogTime()
+                 << "power restore late but window never relocated, restore, late ms"
+                 << (qint64(GetTickCount64()) - powerRestore.deadlineMs);
+    }
+    restorePowerSnapshot();
+#endif
+}
+
+void MainWindow::restorePowerSnapshot()
+{
+#ifdef Q_OS_WIN
+    if (!powerRestore.valid)
+        return;
+    const PowerRestoreSnapshot snapshot = powerRestore;
+    const QScreen *restoreScreen = findPowerRestoreScreen();
+    if (!snapshot.windowGeometry.isValid() || !restoreScreen)
+        return;
+    // 窗口仍原样停留在快照现场（如关屏后系统立刻报告开屏、拓扑并未变化）：
+    // 不消费快照也不动作，真正的还原留给后续拓扑变化事件
+    if (snapshot.maximized) {
+        if (!snapshot.relocated && !isMinimized() && isWindowMaximized()
+            && screen() == restoreScreen && qRound(curDpi) == qRound(snapshot.windowDpi)) {
+            qDebug() << powerLogTime()
+                     << "power restore not needed: maximized window still on original screen";
+            return;
+        }
+    } else if (!snapshot.relocated && !isMinimized() && !isWindowMaximized()
+               && geometry().topLeft() == snapshot.windowGeometry.topLeft()
+               && size() == snapshot.windowGeometry.size()
+               && qRound(curDpi) == qRound(snapshot.windowDpi)) {
+        qDebug() << powerLogTime() << "power restore not needed: window still at snapshot state";
+        return;
+    }
+    // 先失效再执行：还原链中的 move/resize 会驱动事件循环，防止重入重复还原
+    clearPowerRestoreSnapshot();
+    // 拓扑变化时系统会最小化原屏上的窗口，还原前先解除最小化
+    if (isMinimized()) {
+        qDebug() << powerLogTime() << "power restore un-minimize";
+        setWindowState(windowState() & ~Qt::WindowMinimized);
+    }
+    // 系统在唤醒/拓扑重算中可能按“记住的窗口状态”把窗口重新最大化（72.txt）：
+    // 最大化状态下 setGeometry 被钳成整屏（Unable to set geometry），窗口停留在
+    // 最大化效果。先退出最大化，几何还原完成后按快照决定是否再最大化
+    if (isWindowMaximized()) {
+        qDebug() << powerLogTime() << "power restore exit maximized";
+        setWindowState(windowState() & ~Qt::WindowMaximized);
+    }
+
+    // 原屏若在新位置重新接入（分辨率/排列被系统重排），按屏内相对位置还原；
+    // 排列未变时严格还原到原坐标
+    QPoint targetTopLeft = snapshot.windowGeometry.topLeft();
+    if (restoreScreen->geometry() != snapshot.screenGeometry) {
+        targetTopLeft = restoreScreen->geometry().topLeft()
+                + (snapshot.windowGeometry.topLeft() - snapshot.screenGeometry.topLeft());
+        const QRect g = restoreScreen->geometry();
+        targetTopLeft.setX(qBound(g.left(), targetTopLeft.x(),
+                                  qMax(g.left(), g.right() + 1 - snapshot.windowGeometry.width())));
+        targetTopLeft.setY(qBound(g.top(), targetTopLeft.y(),
+                                  qMax(g.top(), g.bottom() + 1 - snapshot.windowGeometry.height())));
+    }
+    qDebug() << powerLogTime() << "power restore" << snapshot.windowGeometry << "->" << targetTopLeft
+             << "dpi"
+             << snapshot.windowDpi << "curDpi" << curDpi << "size" << size();
+
+    // 先恢复尺寸基准与位置：move 跨屏触发系统 WM_DPICHANGED 与 resizeEvent 拦截，
+    // 基准先行才能让拦截换算出的目标尺寸就是快照尺寸
+    baseWindowSize = snapshot.windowBaseSize;
+    baseWindowDpi = snapshot.windowBaseDpi;
+    move(targetTopLeft);
+    const int snapshotDpi = qRound(snapshot.windowDpi);
+    // 原屏当前 DPI 与快照一致时完整还原 DPI 状态；若待还原期间用户改了缩放
+    // 设置，以回屏的当前 DPI 为准，不强行恢复旧缩放比例
+    const int screenDpiNow = restoreScreen->logicalDotsPerInch() > 0
+            ? qRound(restoreScreen->logicalDotsPerInch())
+            : snapshotDpi;
+    if (screenDpiNow != qRound(curDpi))
+        applyScreenDpiChange(screenDpiNow);
+    // 贴边保护/取整可能让缩放链跳过 resize：以快照尺寸收尾
+    if (screenDpiNow == snapshotDpi && size() != snapshot.windowGeometry.size()) {
+        qDebug() << powerLogTime() << "power restore resize snapshot size"
+                 << snapshot.windowGeometry.size() << "from"
+                 << size();
+        resize(snapshot.windowGeometry.size());
+    }
+    if (snapshot.maximized) {
+        qDebug() << powerLogTime() << "power restore maximize on original screen";
+        showMaximized();
+    }
+    screenChanged = false;
+#endif
+}
+
+void MainWindow::clearPowerRestoreSnapshot()
+{
+    if (!powerRestore.valid)
+        return;
+    powerRestore = PowerRestoreSnapshot();
+}
+
+void MainWindow::reconcileDpiWithActualMonitor()
+{
+#ifdef Q_OS_WIN
+    if (isSizeMoveDrag)
+        return;
+    HWND hwnd = nativeHandle();
+    if (!hwnd)
+        hwnd = reinterpret_cast<HWND>(winId());
+    if (!hwnd)
+        return;
+    // 以窗口实际所在显示器的 DPI 为准：Qt 在睡眠唤醒/拓扑重算期间可能把窗口
+    // 记在临时屏上，screen()/curDpi 与窗口实际位置不一致
+    const UINT actualDpi = GetDpiForWindow(hwnd);
+    if (actualDpi == 0 || qRound(curDpi) == int(actualDpi))
+        return;
+    qDebug() << powerLogTime() << "reconcile dpi with actual monitor" << actualDpi << "curDpi" << curDpi
+             << "screen" << (screen() ? screen()->name() : QString());
+    screenChanged = false;
+    applyScreenDpiChange(int(actualDpi));
+#endif
+}
+
+void MainWindow::onSuspendWakeObserved(const char *source)
+{
+#ifdef Q_OS_WIN
+    if (powerRestore.valid) {
+        // 唤醒通知到达时原屏可能不在：快照升级为睡眠场景，5 秒还原窗口从
+        // 此刻起算。心跳与 PBT 通知可能先后到达，取较早的截止时刻
+        powerRestore.suspend = true;
+        const qint64 deadline = qint64(GetTickCount64()) + kTopologySettleMs;
+        if (powerRestore.deadlineMs == 0 || deadline < powerRestore.deadlineMs)
+            powerRestore.deadlineMs = deadline;
+        qDebug() << powerLogTime() << "suspend wake observed by" << source << "remaining ms"
+                 << (powerRestore.deadlineMs - qint64(GetTickCount64()));
+    } else {
+        qDebug() << powerLogTime() << "suspend wake observed by" << source << "no snapshot";
+    }
+    // 原屏可能已在唤醒前恢复（此时不会再发 screenAdded）
+    QTimer::singleShot(0, this, &MainWindow::tryRestoreAfterPowerEvent);
+    scheduleSuspendSafetyNet();
+#else
+    Q_UNUSED(source);
+#endif
+}
+
+void MainWindow::extendRestoreDeadline(const char *reason)
+{
+#ifdef Q_OS_WIN
+    if (!powerRestore.valid || !powerRestore.suspend)
+        return;
+    const qint64 deadline = qint64(GetTickCount64()) + kTopologySettleMs;
+    if (deadline > powerRestore.deadlineMs) {
+        powerRestore.deadlineMs = deadline;
+        qDebug() << powerLogTime() << reason << "extends restore deadline" << kTopologySettleMs
+                 << "ms from now";
+    }
+    scheduleSuspendSafetyNet();
+    QTimer::singleShot(0, this, &MainWindow::tryRestoreAfterPowerEvent);
+#else
+    Q_UNUSED(reason);
+#endif
+}
+
+void MainWindow::scheduleSuspendSafetyNet()
+{
+#ifdef Q_OS_WIN
+    // 安全网：稳定时长再宽限 5 秒后原屏仍未回来、窗口仍悬在原屏坐标时，
+    // 移回主屏，避免唤醒时原屏名义存在随后离线、窗口永久不可见。最小化的
+    // 窗口在任务栏可见、系统还原时仍会回到原屏位置，不做抢占
+    QTimer::singleShot(kTopologySettleMs + 5000, this, [this]() {
+        if (!powerRestore.valid || !powerRestore.suspend || isMinimized())
+            return;
+        // 原屏已经回来（例如窗口被系统拉回原屏、正在等待还原）时不做抢占
+        if (findPowerRestoreScreen())
+            return;
+        relocateAfterSuspendWake();
+    });
+#endif
+}
+
+void MainWindow::relocateAfterSuspendWake()
+{
+#ifdef Q_OS_WIN
+    if (!powerRestore.valid || !powerRestore.suspend || isSizeMoveDrag)
+        return;
+    // 窗口仍停在原屏坐标（睡眠期间系统只把窗口名义上归到临时屏，没有挪
+    // 坐标）才需要移动；系统已把窗口移走或已被移回主屏时不重复处理
+    const QRect winRect = isMinimized() ? powerRestore.windowGeometry : geometry();
+    if (!winRect.intersects(powerRestore.screenGeometry))
+        return;
+    moveWindowToPrimary(powerRestore, "suspend wake relocate to primary");
+#endif
+}
+
+void MainWindow::moveWindowToPrimary(const PowerRestoreSnapshot &snapshot, const char *reason)
+{
+#ifdef Q_OS_WIN
+    if (isSizeMoveDrag)
+        return;
+    QScreen *primary = QGuiApplication::primaryScreen();
+    if (!primary || primary->geometry() == snapshot.screenGeometry)
+        return;
+    const int primaryDpi = qRound(primary->logicalDotsPerInch());
+    const QSize targetSize = dpiScaledSize(primaryDpi);
+    // 屏内相对位置不变（窗口在原屏内的偏移原样搬到主屏），越界部分夹回
+    // 主屏可用区域
+    const QRect avail = primary->availableGeometry();
+    QPoint target = avail.topLeft()
+            + (snapshot.windowGeometry.topLeft() - snapshot.screenGeometry.topLeft());
+    target.setX(qBound(avail.left(), target.x(),
+                       qMax(avail.left(), avail.right() + 1 - targetSize.width())));
+    target.setY(qBound(avail.top(), target.y(),
+                       qMax(avail.top(), avail.bottom() + 1 - targetSize.height())));
+    if (isMinimized()) {
+        // 恢复最小化窗口时系统使用 WINDOWPLACEMENT.rcNormalPosition（最小化
+        // 前的位置），对最小化窗口的 move 会被它覆盖：先把该值改成目标位置，
+        // 再解除最小化，恢复后窗口才会落在主屏
+        HWND hwnd = nativeHandle();
+        if (!hwnd)
+            hwnd = reinterpret_cast<HWND>(winId());
+        if (hwnd) {
+            WINDOWPLACEMENT wp = { sizeof(WINDOWPLACEMENT) };
+            if (GetWindowPlacement(hwnd, &wp)) {
+                wp.rcNormalPosition.left = target.x();
+                wp.rcNormalPosition.top = target.y();
+                wp.rcNormalPosition.right = target.x() + targetSize.width();
+                wp.rcNormalPosition.bottom = target.y() + targetSize.height();
+                SetWindowPlacement(hwnd, &wp);
+            }
+        }
+        qDebug() << powerLogTime() << reason << "un-minimize";
+        setWindowState(windowState() & ~Qt::WindowMinimized);
+        // 恢复位置已写入 WINDOWPLACEMENT，记为已定位到主屏（超时判定依据）
+        powerRestore.relocated = true;
+        // 解除最小化与系统恢复窗口位置异步生效，等还原落地后再移动/缩放；
+        // 仍处于最小化则继续等
+        QTimer::singleShot(200, this, [this, snapshot, reason]() {
+            moveWindowToPrimary(snapshot, reason);
+        });
+        return;
+    }
+    // 最大化状态下 move/resize 被系统钳成整屏（72.txt）：先退出最大化，
+    // 定位与缩放对普通窗口生效，快照为最大化时末尾再在主屏最大化
+    if (isWindowMaximized()) {
+        qDebug() << powerLogTime() << reason << "exit maximized";
+        setWindowState(windowState() & ~Qt::WindowMaximized);
+    }
+    qDebug() << powerLogTime() << reason << target << "size" << targetSize << "dpi" << primaryDpi
+             << "curDpi"
+             << curDpi << "from" << snapshot.windowGeometry;
+    {
+        HWND dbgHwnd = nativeHandle();
+        if (!dbgHwnd)
+            dbgHwnd = reinterpret_cast<HWND>(winId());
+        RECT dbgRect = {};
+        if (dbgHwnd && GetWindowRect(dbgHwnd, &dbgRect)) {
+            qDebug() << "relocate native state, iconic" << (IsIconic(dbgHwnd) != FALSE)
+                     << "rect" << QRect(dbgRect.left, dbgRect.top, dbgRect.right - dbgRect.left,
+                                        dbgRect.bottom - dbgRect.top)
+                     << "qt" << geometry();
+        }
+    }
+    move(target);
+    powerRestore.relocated = true;
+    if (primaryDpi != qRound(curDpi)) {
+        applyScreenDpiChange(primaryDpi);
+    } else if (!isWindowMaximized() && !isSnappedToScreenEdge()
+               && targetSize != size()) {
+        resize(targetSize);
+    }
+    if (snapshot.maximized) {
+        qDebug() << powerLogTime() << reason << "maximize on primary";
+        showMaximized();
+    }
+    screenChanged = false;
+#endif
+}
+
+void MainWindow::enforceKeepOffScreen()
+{
+#ifdef Q_OS_WIN
+    if (!keepOffGuard.active)
+        return;
+    if (qint64(GetTickCount64()) > keepOffGuard.expireMs) {
+        keepOffGuard.active = false;
+        return;
+    }
+    // 用户在拖动（未收到 WM_ENTERSIZEMOVE 的程序化移动除外）：交给用户
+    if (isSizeMoveDrag)
+        return;
+    const PowerRestoreSnapshot &snap = keepOffGuard.snapshot;
+    // 窗口已登录到原屏（QScreen 命中）或矩形落入原屏范围才需要纠正
+    const QScreen *s = screen();
+    const bool onOriginalScreen = s && findScreenForSnapshot(snap) == s;
+    if (!onOriginalScreen) {
+        const QRect winRect = isMinimized() ? snap.windowGeometry : geometry();
+        if (!winRect.intersects(snap.screenGeometry))
+            return;
+    }
+    {
+        HWND dbgHwnd = nativeHandle();
+        if (!dbgHwnd)
+            dbgHwnd = reinterpret_cast<HWND>(winId());
+        RECT dbgRect = {};
+        if (dbgHwnd && GetWindowRect(dbgHwnd, &dbgRect)) {
+            qDebug() << powerLogTime() << "keep window off original screen, guard, native rect"
+                     << QRect(dbgRect.left, dbgRect.top, dbgRect.right - dbgRect.left,
+                              dbgRect.bottom - dbgRect.top)
+                     << "qt" << geometry();
+        }
+    }
+    moveWindowToPrimary(snap, "keep window off original screen");
+#endif
+}
+
 void MainWindow::applyScreenDpiChange(int newDpi)
 {
     qDebug() << "applyScreenDpiChange newDpi" << newDpi << "curDpi" << curDpi;
@@ -1815,6 +2543,7 @@ void MainWindow::resizeEvent(QResizeEvent *event)
         avoidRepeatSelfFun = false;
         return;
     }
+    rememberNormalGeometry();
     // 跨屏拖动中系统按 DPI 缩放窗口（WM_DPICHANGED）会触发本 resizeEvent：
     // 若不拦截，普通布局路径会把子部件按新窗口尺寸重新布局（如
     // SettingWidget::setSize 按新宽度重排，且 resetWidgetSize 会把新尺寸
