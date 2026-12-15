@@ -712,7 +712,16 @@ void MainWindow::showEvent(QShowEvent *event)
 
     //     applyDWMShadow();
     // }
-    applyDWMShadow();
+    // 首次显示（非系统触发）同步应用 DWM 阴影；最小化恢复等系统触发的
+    // spontaneous show 必须异步：Qt 在 WindowStateChange 恢复分支里先发
+    // spontaneous QShowEvent、之后才复位 childrenHiddenByWState，这里若同步
+    // 调用 applyDWMShadow 的 RedrawWindow(RDW_UPDATENOW)，同步 WM_PAINT →
+    // QExposeEvent 会被 QWidgetWindow::handleExposeEvent 当作“恢复后首次暴露”
+    // 再次派发 QShowEvent，重入 showEvent 与 applyChatInputHeightForDpi
+    if (event->spontaneous())
+        QTimer::singleShot(0, this, &MainWindow::applyDWMShadow);
+    else
+        applyDWMShadow();
     // 首次显示后确认窗口样式：显示路径上 Qt 可能重算样式丢失边缘拉伸位
     ensureFrameStyle("showEvent");
     // 显示器电源状态通知（GUID_CONSOLE_DISPLAY_STATE）只投递给注册过的窗口；
