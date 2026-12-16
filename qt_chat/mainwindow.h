@@ -93,8 +93,10 @@ private:
     // 设置改变、首次显示时被系统放到 DPI 不同的屏上）重算像素字号，并驱动
     // resizeEvent 的 isDpiChanged 缩放链——窗口与全部部件按 DPI 比例缩放、
     // 各部件 updateSize 重设几何与字体、消息部件（WebEngineView/CodeEditor）
-    // 以新字号重建，保证部件物理大小跨屏一致
-    void applyScreenDpiChange(int newDpi);
+    // 以新字号更新。atomicRefresh=true 用于系统缩放变更等非拖拽场景：先冻结
+    // 画面等待全部 MessageWidget 子视口重排量测完成，再一次性应用窗口几何并
+    // 重绘，避免过渡期显示上一比例的旧字体残影
+    void applyScreenDpiChange(int newDpi, bool atomicRefresh = true);
     // 窗口所在屏变化（QWindow::screenChanged）：系统 DPI 设置变更时窗口在
     // 拓扑重算中会临时跨屏再回到原屏，期间按临时屏 DPI 执行过缩放链，回到
     // 原屏后没有可靠的 WM_DPICHANGED 时序，界面会停留在临时屏字号/尺寸上
@@ -219,6 +221,18 @@ private:
     // MessageWidget 的最大宽度：与展开状态无关，未展开时约为 chatShow 宽度的 2/3，
     // 展开时 AI 消息达到该宽度后右边缘与用户消息 ImageLabel 右边缘对齐
     int messageWidgetMaxWidth() const;
+    // 按指定主部件宽度与 DPI 计算 MessageWidget 最大宽度：系统缩放冻结切换时
+    // 主窗口尚未 resize，需提前按目标尺寸算出刷新用的最大宽度
+    int messageWidgetMaxWidthForWidth(int mainWidgetWidth, qreal dpi) const;
+    // 冻结旧画面，等待本次 DPI 刷新触发的全部 ThinkWidget 量测回调稳定（含超时兜底）
+    void waitForAtomicDpiMessageRefresh(const QList<MessageWidget *> &widgets,
+                                        quint64 generation);
+    // 系统缩放变更在 WM_DPICHANGED 进入平台层处理前预刷新消息内容：Qt 平台层会
+    // 在收到该消息时立即把原生窗口改到新 DPI 建议矩形，若此时内容尚未更新，
+    // 新窗口尺寸中会短暂显示上一比例的旧内容形成残影。这里先冻结画面完成全部
+    // MessageWidget 重排量测，随后交回 Qt 处理窗口几何，resizeEvent 链尾一次切换
+    void beginAtomicDpiPreRefresh(int newDpi, const QRect &suggestedRect);
+    void finishAtomicDpiRefresh(quint64 generation);
     // 按当前 chatShow 宽度同步单个 item 部件的尺寸、布局边距与 sizeHint
     void updateItemLayout(QWidget *itemWidget, MessageWidget *messageWidget, QListWidgetItem *item);
     // 聊天记录部件展开/收起后只调整 item 布局边距，不重建 MessageWidget
@@ -226,7 +240,7 @@ private:
     // 跨 DPI 屏拖动未释放鼠标前的轻量刷新：按新 DPI 重设各 MessageWidget
     // 内文本/代码块的字体与尺寸（不重建控件，避免阻塞拖拽模态循环），
     // 使消息区域在未释放鼠标时就呈现正确比例
-    void messageWidgetUpdateSize(qreal curDpi, qreal lastDpi);
+    void messageWidgetUpdateSize(qreal curDpi, qreal lastDpi, int maxWidthOverride = -1);
     // 非拖拽宽度变化（最大化/恢复/Snap/程序化 resize）与 DPI 过渡的立即刷新：
     // 0ms 单次触发合并同一事件循环内的多次请求；fromDpi/toDpi 有效时表示
     // DPI 过渡（DPI 链尾传入 lastDpi/curDpi），一次过渡只换算一次
@@ -441,6 +455,11 @@ private:
     // int uiRectHeight;
     // QPoint pressPosDistanceUiGlobalTL;
     bool isDpiChanged;
+    // 系统缩放变更的冻结切换：进行中重入保护；消息已提前按目标 DPI 刷新完成
+    // 时由 resizeEvent 链尾跳过再次调度消息刷新
+    bool isAtomicDpiRefresh = false;
+    bool dpiMessageRefreshPreCompleted = false;
+    quint64 atomicDpiRefreshGeneration = 0;
     // bool mouseLeftButtonIsPress;
     QMap<QString, QVariant> widgetSizeDict;
     bool avoidRepeatSelfFun;

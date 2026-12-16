@@ -270,6 +270,7 @@ void ThinkWidget::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
 {
     if (lastDpi <= 0 || curDpi <= 0 || newMaxWidth <= 0)
         return;
+    sizeUpdatePending = true;
     // 取消刷新前排队中的量测：旧定时器可能在页面按新宽度重排前触发，
     // 量到旧视口宽度并写回，导致宽度停留在旧屏尺寸
     updateSizeTimer->stop();
@@ -526,6 +527,14 @@ int ThinkWidget::scaledPx(int base) const
     return DpiUtil::scalePx(base, appContext->currentDpi());
 }
 
+void ThinkWidget::notifySizeUpdateFinished()
+{
+    if (!sizeUpdatePending)
+        return;
+    sizeUpdatePending = false;
+    emit updateSizeFinished(this);
+}
+
 void ThinkWidget::onUpdateSize()
 {
     // 页面正在加载/重建（setHtml 之后、文档就绪之前）时 documentElement 为 null，
@@ -557,11 +566,14 @@ getPageSize();
                 self->isSetTextEnd = false;
                 self->isSizeFinish = true;
             }
+            self->notifySizeUpdateFinished();
             return;
         }
         QList<QVariant> list = res.toList();
-        if (list.size() != 3)
+        if (list.size() != 3) {
+            self->notifySizeUpdateFinished();
             return;
+        }
         // 页面视口尚未跟上控件宽度（重排未提交）：此刻量到的是旧视口下的
         // 尺寸，等下一次 contentsSizeChanged / 定时器再量，避免写回旧宽度
         if (list[2].toInt() != self->webEngineView->width()) {
@@ -580,6 +592,7 @@ getPageSize();
                 self->isSetTextEnd = false;
                 self->isSizeFinish = true;
             }
+            self->notifySizeUpdateFinished();
             return;
         }
         self->viewportMismatchCount = 0;
@@ -596,6 +609,7 @@ getPageSize();
                 self->isSetTextEnd = false;
                 self->isSizeFinish = true;
             }
+            self->notifySizeUpdateFinished();
             return;
         }
         self->webEngineSize = QSize(w, h);
@@ -614,6 +628,7 @@ getPageSize();
             self->isSetTextEnd = false;
             self->isSizeFinish = true;
         }
+        self->notifySizeUpdateFinished();
         qDebug() << "ThinkWidget onUpdateSize end" << self.data();
     });
 }

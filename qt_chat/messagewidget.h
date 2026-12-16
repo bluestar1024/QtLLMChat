@@ -63,6 +63,7 @@ public:
     bool getThinkIsExpanded();
     void showFunWidget();
     void hideFunWidget();
+    bool isRenderingAborted() const { return renderingAborted; }
 
     void setSize();
     void setText(const QString &text);

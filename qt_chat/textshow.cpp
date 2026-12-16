@@ -43,11 +43,14 @@ getPageSize();
                 self->isSetTextEnd = false;
                 self->isSizeFinish = true;
             }
+            self->notifySizeUpdateFinished();
             return;
         }
         QList<QVariant> list = res.toList();
-        if (list.size() != 2)
+        if (list.size() != 2) {
+            self->notifySizeUpdateFinished();
             return;
+        }
         int w = list[0].toInt();
         int h = list[1].toInt();
         qDebug() << "WebEngineView get size:" << w << h << self.data();
@@ -66,6 +69,7 @@ getPageSize();
                 self->isSetTextEnd = false;
                 self->isSizeFinish = true;
             }
+            self->notifySizeUpdateFinished();
             return;
         }
         self->webEngineSize = QSize(w, h);
@@ -92,6 +96,7 @@ getPageSize();
                 qDebug() << "textShow executeNext emit" << self.data();
             }
         }
+        self->notifySizeUpdateFinished();
         qDebug() << "textShow onUpdateSize end" << self.data();
     });
 }
