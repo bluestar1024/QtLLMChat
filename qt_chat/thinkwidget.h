@@ -56,6 +56,12 @@ public:
     // 错误尺寸（75.txt：首个 thinkWidget 文本不显示）
     void showEvent(QShowEvent *event) override;
 
+signals:
+    void setSizeFinished();
+    // 一次 updateSize() 请求对应的页面重排+量测已完成（含放弃量测的收敛路径）：
+    // 供 MainWindow 系统缩放变更时等待全部消息视口更新稳定后再解除冻结
+    void updateSizeFinished(ThinkWidget *widget);
+
 protected:
     WebEngineView *webEngineView;
     QHBoxLayout *mainHLayout;
@@ -74,12 +80,13 @@ protected:
     // 页面视口宽度与控件宽度未同步时的等待次数（跨 DPI 轻量刷新后重排
     // 尚未提交）：限次后放弃本次量测，避免隐藏控件下无限轮询
     int viewportMismatchCount;
+    // 最近一次 updateSize() 请求尚未发出 updateSizeFinished() 信号
+    bool sizeUpdatePending = false;
     bool waitForValidSize();
     // 144 基准像素 → 当前屏 DPI 下的物理像素（供子类按当前 DPI 换算布局常量）
     int scaledPx(int base) const;
-
-signals:
-    void setSizeFinished();
+    // 结束本次 updateSize() 请求并通知等待方（重复调用仅首次生效）
+    void notifySizeUpdateFinished();
 
 private slots:
     void onPageLoadFinished(bool success);

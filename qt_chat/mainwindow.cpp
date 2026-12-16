@@ -13,6 +13,9 @@
 #include <QDateTime>
 #include <QTime>
 #include <QPointer>
+#include <QtCore/QEventLoop>
+#include <QtCore/QElapsedTimer>
+#include <QtCore/QSet>
 
 namespace {
 // 电源/拓扑链路日志时间戳（测试诊断用，验证后移除）：Qt Creator 控制台
@@ -1222,7 +1225,7 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
             // 期间被系统临时缩放覆盖的 widgetSizeDict["MainWindow"]，也不
             // 依赖拖拽开始快照（来回跨屏时快照属于另一个 DPI，会算错）
             qDebug() << "WM_EXITSIZEMOVE screenChanged, applyScreenDpiChange" << releaseDpi;
-            applyScreenDpiChange(releaseDpi);
+            applyScreenDpiChange(releaseDpi, false);
         }
         // 注意：这里不能无条件按 DPI 基准校正窗口尺寸。Aero Snap 的最终矩形由
         // 系统在退出拖拽前后分两步应用（先给尺寸、位置稍后到位），最大化的还原
@@ -1321,6 +1324,29 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
             qDebug() << powerLogTime() << "session unlock";
             extendRestoreDeadline("session unlock");
         }
+        break;
+    }
+
+    case WM_DPICHANGED: {
+        const int newDpi = HIWORD(msg->wParam);
+        const RECT *suggested = reinterpret_cast<const RECT *>(msg->lParam);
+        if (suggested && newDpi > 0 && !isSizeMoveDrag && !isBuildingChatRecord
+            && !isSwitchingChatRecord && !isAtomicDpiRefresh && isVisible()
+            && !isMinimized() && newDpi != qRound(curDpi) && !messageWidgetList.isEmpty()) {
+            // 系统缩放比例变更（非拖拽）：窗口此时仍处于旧画面，先在旧几何下把
+            // 消息内容刷新到新 DPI 并等待稳定，再交回 Qt 平台层应用新窗口几何；
+            // 跨屏程序化移动的 WM_DPICHANGED 由原有 resizeEvent 拦截/缩放链处理
+            const QScreen *centerScreen = QGuiApplication::screenAt(geometry().center());
+            const QScreen *winScreen = screen();
+            if (!centerScreen || !winScreen || centerScreen == winScreen) {
+                const QRect suggestedRect(suggested->left, suggested->top,
+                                          suggested->right - suggested->left,
+                                          suggested->bottom - suggested->top);
+                beginAtomicDpiPreRefresh(newDpi, suggestedRect);
+            }
+        }
+        // 不拦截消息：继续交回 Qt 平台层完成屏幕/DPI 内部状态同步与窗口几何应用，
+        // 但消息内容已在新几何生效前完成重排，resizeEvent 末尾一次性解除冻结
         break;
     }
 
@@ -1870,7 +1896,7 @@ void MainWindow::mouseReleaseEvent(QMouseEvent *event)
             // 用 Qt 维护的当前屏取值：缓存的 curScreen 可能因显示拓扑变化已被销毁
             const QScreen *releaseScreen = screen();
             if (releaseScreen)
-                applyScreenDpiChange(qRound(releaseScreen->logicalDotsPerInch()));
+                applyScreenDpiChange(qRound(releaseScreen->logicalDotsPerInch()), false);
         }
     }
     QMainWindow::mouseReleaseEvent(event);
@@ -2489,14 +2515,73 @@ void MainWindow::enforceKeepOffScreen()
 #endif
 }
 
-void MainWindow::applyScreenDpiChange(int newDpi)
+void MainWindow::applyScreenDpiChange(int newDpi, bool atomicRefresh)
 {
-    qDebug() << "applyScreenDpiChange newDpi" << newDpi << "curDpi" << curDpi;
+    qDebug() << "applyScreenDpiChange newDpi" << newDpi << "curDpi" << curDpi
+             << "atomic" << atomicRefresh;
     // 当前 DPI 写入 AppContext：此后构造的消息控件按新 DPI 换算 144 基准常量
     // （同 DPI 提前返回时也写入，保证首次显示时与窗口实际所在屏一致）
     appContext->setCurrentDpi(newDpi);
     if (newDpi == curDpi)
         return;
+    if (isAtomicDpiRefresh) {
+        // 冻结等待期间系统又触发一次 DPI 变化：忽略本次，结束后由
+        // scheduleDpiSettleCheck 兜底校正到最新屏 DPI
+        qDebug() << "applyScreenDpiChange ignored during atomic refresh" << newDpi;
+        return;
+    }
+    const bool atomic = atomicRefresh && !isSizeMoveDrag && !isBuildingChatRecord
+            && !isSwitchingChatRecord && !messageWidgetList.isEmpty() && isVisible()
+            && !isMinimized();
+    if (atomic) {
+        isAtomicDpiRefresh = true;
+        ++atomicDpiRefreshGeneration;
+        const quint64 generation = atomicDpiRefreshGeneration;
+        // 冻结当前画面：冻结期间子控件尺寸/字体/WebEngine 页面继续更新，但不绘制
+        // 到窗口，避免旧比例 WebEngine 画面显示在新比例布局中形成残影
+        setUpdatesEnabled(false);
+        messageImmediateRefreshTimer.stop();
+        pendingRefreshFromDpi = 0;
+        pendingRefreshToDpi = 0;
+        lastDpi = curDpi;
+        curDpi = newDpi;
+        appContext->setWindowFontPixelSize(
+                std::ceil(appContext->windowFontPointSize() * (curDpi / 72.0)));
+        appContext->setTitleFontPixelSize(
+                std::ceil(appContext->titleFontPointSize() * (curDpi / 72.0)));
+        applyToolTipFont();
+        isDpiChanged = true;
+        applyLayoutDpiScale(curDpi);
+        {
+            const QSize minBase = widgetSizeDict["MainWindow minimumSize"].value<QSize>();
+            if (minBase.isValid())
+                setMinimumSize(DpiUtil::scaleSize(minBase, curDpi));
+        }
+        const QSize target = dpiScaledSize(curDpi);
+        // 冻结期间主窗口尚未 resize：按缩放链最终会得到的主部件宽度提前算出
+        // 消息最大宽度，使消息在窗口切换前就已按新 DPI 排版/量测完成
+        const int mx = DpiUtil::scalePx(widgetSizeDict["mainWidget x"].value<int>(), curDpi, 0);
+        const bool willResizeWindow =
+                !isWindowMaximized() && !isSnappedToScreenEdge() && target != size();
+        const int finalWindowWidth = willResizeWindow ? target.width() : width();
+        const int targetMainWidgetWidth =
+                isWindowMaximized() ? width() : qMax(finalWindowWidth - 2 * mx, 1);
+        const int targetMaxWidth = messageWidgetMaxWidthForWidth(targetMainWidgetWidth, curDpi);
+        // 现有 MessageWidget 列表快照：等待期间列表结构不重建
+        const QList<MessageWidget *> widgets = messageWidgetList;
+        messageWidgetUpdateSize(curDpi, lastDpi, targetMaxWidth);
+        waitForAtomicDpiMessageRefresh(widgets, generation);
+        dpiMessageRefreshPreCompleted = true;
+        if (willResizeWindow) {
+            resize(target);
+        } else {
+            QResizeEvent e(size(), size());
+            resizeEvent(&e);
+        }
+        if (isAtomicDpiRefresh)
+            finishAtomicDpiRefresh(generation);
+        return;
+    }
     lastDpi = curDpi;
     curDpi = newDpi;
     // 像素字号按新屏 DPI 从磅值重算：全部像素字号控件重设字体后，WebEngineView
@@ -2545,6 +2630,10 @@ void MainWindow::applyScreenDpiChange(int newDpi)
 void MainWindow::resizeEvent(QResizeEvent *event)
 {
     Q_UNUSED(event);
+    // 系统缩放冻结切换期间（窗口尚未按新 DPI 应用）忽略外部 resize 事件，
+    // 等消息视口全部更新稳定后由 applyScreenDpiChange 统一走缩放链
+    if (isAtomicDpiRefresh && !dpiMessageRefreshPreCompleted)
+        return;
     // 本帧已在 DPI 链中按高度基准重新分配 chatInput 的 pane 高度：末尾不再回写
     // 基准（此时 chatInput 尚未按新 pane 高度重新布局，旧高度会污染基准）
     bool skipInputHeightBaseCapture = false;
@@ -2581,7 +2670,7 @@ void MainWindow::resizeEvent(QResizeEvent *event)
                 // 最小尺寸限制卡住，窗口与部件比例失常）
                 // 轻量刷新不在缩放链尾重复调度（拖动中会与 WM_EXITSIZEMOVE 的
                 // singleShot(0) 入口合并），这里直接按新 DPI 刷新一次消息部件
-                applyScreenDpiChange(targetDpi);
+                applyScreenDpiChange(targetDpi, false);
                 isDpiDragPending = false;
                 dpiDragHandled = true;
                 // 释放鼠标后统一走轻量刷新入口（单次触发，不阻塞拖拽），
@@ -2753,8 +2842,10 @@ void MainWindow::resizeEvent(QResizeEvent *event)
         }
         // 链尾：消息部件按 (lastDpi → curDpi) 做一次轻量刷新（字体/高度换算 +
         // 宽度重设），一次 DPI 过渡只换算一次；与宽度刷新经同一个 0ms 定时器
-        // 合并执行
-        scheduleMessageImmediateRefresh(lastDpi, curDpi);
+        // 合并执行。系统缩放冻结切换已在窗口 resize 前完成消息刷新时跳过，
+        // 由 applyScreenDpiChange 解除冻结前统一激活布局并重排 item
+        if (!dpiMessageRefreshPreCompleted)
+            scheduleMessageImmediateRefresh(lastDpi, curDpi);
     }
     // 注意：这里不再用当前尺寸回写 DPI 物理尺寸基准——系统在缩放设置变更的
     // 拓扑重算、窗口临时跨屏期间会主动改窗口尺寸（且尺寸与其报告的 DPI 可能
@@ -2768,6 +2859,8 @@ void MainWindow::resizeEvent(QResizeEvent *event)
                                  << " size " << size() << " capture " << captureBase << " snapped "
                                  << isSnappedToScreenEdge() << " mainWidget " << mainWidget->size()
                                  << " chatFun " << chatFun->size();
+    if (isAtomicDpiRefresh && dpiMessageRefreshPreCompleted)
+        finishAtomicDpiRefresh(atomicDpiRefreshGeneration);
     // chatInput 高度参与 DPI 缩放：本帧已按 144 基准重设 pane 高度；布局可能还
     // 待在事件循环里激活（此时 splitter 高度仍是旧值、sizes 会被按比例重排），
     // 再兜底一次（按基准绝对换算，重复执行结果不变）
@@ -2989,6 +3082,20 @@ int MainWindow::minMessageWidgetMaxWidthPx() const
     return DpiUtil::scalePx(minMessageWidgetMaxWidth, curDpi);
 }
 
+int MainWindow::messageWidgetMaxWidthForWidth(int mainWidgetWidth, qreal dpi) const
+{
+    if (dpi <= 0)
+        dpi = curDpi > 0 ? curDpi : qreal(DpiUtil::kBaseDpi);
+    int left = 0, right = 0;
+    if (chatShowVLayout)
+        chatShowVLayout->getContentsMargins(&left, nullptr, &right, nullptr);
+    const int contentWidth = mainWidgetWidth - mainWidgetWidth / 3;
+    const int maxWidth =
+            qMin((mainWidgetWidth - left - right) * 2 / 3,
+                 (contentWidth - left - right) - DpiUtil::scalePx(itemRightMargin, dpi));
+    return qMax(DpiUtil::scalePx(minMessageWidgetMaxWidth, dpi), maxWidth);
+}
+
 int MainWindow::messageWidgetMaxWidth() const
 {
     // 最大宽度与聊天记录部件的展开状态无关（否则展开前后创建的 MessageWidget
@@ -2998,11 +3105,10 @@ int MainWindow::messageWidgetMaxWidth() const
     //    其右边缘（左边距 0 + 最大宽度）正好落在 chatShow 宽度 - itemRightMargin 处，
     //    与用户消息 ImageLabel 的右边缘在垂直方向上对齐，
     //    因此展开/收起只需调整 itemRecvHLayout 的边距，MessageWidget 不用重建
-    const int maxWidth =
-            qMin(chatShowWidth(false) * 2 / 3, chatShowWidth(true) - itemRightMarginPx());
+    const int maxWidth = messageWidgetMaxWidthForWidth(mainWidget->width(), curDpi);
     qDebug() << "minMessageWidgetMaxWidth:" << minMessageWidgetMaxWidthPx()
              << "maxWidth:" << maxWidth;
-    return qMax(minMessageWidgetMaxWidthPx(), maxWidth);
+    return maxWidth;
 }
 
 void MainWindow::updateItemLayout(QWidget *itemWidget, MessageWidget *messageWidget,
@@ -3049,7 +3155,7 @@ void MainWindow::messageWidgetItemRelayout()
              << "messageWidget maxWidth:" << messageWidgetMaxWidth() << "count:" << count;
 }
 
-void MainWindow::messageWidgetUpdateSize(qreal curDpi, qreal lastDpi)
+void MainWindow::messageWidgetUpdateSize(qreal curDpi, qreal lastDpi, int maxWidthOverride)
 {
     // 跨 DPI 屏拖动未释放鼠标前：消息部件的完整重建要等释放后执行（重建耗时，
     // 在拖拽模态循环中执行会阻塞拖拽），但不刷新则消息内文本/代码块仍按旧屏
@@ -3059,7 +3165,7 @@ void MainWindow::messageWidgetUpdateSize(qreal curDpi, qreal lastDpi)
     // 轻量刷新按 curDpi 更新各控件内部常量，同步写入 AppContext，
     // 供子控件异步量测回调（onUpdateSize）按同一 DPI 换算
     appContext->setCurrentDpi(curDpi);
-    const int maxWidth = messageWidgetMaxWidth();
+    const int maxWidth = maxWidthOverride > 0 ? maxWidthOverride : messageWidgetMaxWidth();
     for (auto *messageWidget : messageWidgetList) {
         if (messageWidget)
             messageWidget->updateSize(curDpi, lastDpi, maxWidth);
@@ -3068,6 +3174,153 @@ void MainWindow::messageWidgetUpdateSize(qreal curDpi, qreal lastDpi)
     messageWidgetItemRelayout();
     qDebug() << "MainWindow messageWidgetUpdateSize" << curDpi << lastDpi << "count"
              << messageWidgetList.size() << "maxWidth" << maxWidth;
+}
+
+void MainWindow::beginAtomicDpiPreRefresh(int newDpi, const QRect &suggestedRect)
+{
+    isAtomicDpiRefresh = true;
+    ++atomicDpiRefreshGeneration;
+    const quint64 generation = atomicDpiRefreshGeneration;
+    qDebug() << "atomic dpi pre-refresh start newDpi" << newDpi << "curDpi" << curDpi
+             << "suggested" << suggestedRect;
+    // 冻结当前画面：此时窗口尚未被 Qt 平台层改到新几何，旧画面原样停留；
+    // 等待期间子控件继续刷新但不绘制，解除冻结后一次性呈现新比例内容
+    setUpdatesEnabled(false);
+    messageImmediateRefreshTimer.stop();
+    messageWidthRefreshTimer.stop();
+    pendingRefreshFromDpi = 0;
+    pendingRefreshToDpi = 0;
+    lastDpi = curDpi;
+    curDpi = newDpi;
+    appContext->setWindowFontPixelSize(
+            std::ceil(appContext->windowFontPointSize() * (curDpi / 72.0)));
+    appContext->setTitleFontPixelSize(
+            std::ceil(appContext->titleFontPointSize() * (curDpi / 72.0)));
+    applyToolTipFont();
+    isDpiChanged = true;
+    applyLayoutDpiScale(curDpi);
+    // 等待期间窗口仍为旧尺寸：新 DPI 下的最小尺寸可能大于旧窗口，直接应用会
+    // 立即把窗口放大破坏冻结画面；先替换为极小的非空限制，最终切换完成时再恢复。
+    // 不能用 (0,0)：空尺寸会被 QLayout::SetDefaultConstraint 视为“未设置最小尺寸”，
+    // 布局激活时会把窗口最小尺寸改成旧布局的最小尺寸，随后缩放链尾 resize 缩小窗口
+    // 会被该旧最小值夹住，出现窗口宽度不随 DPI 缩小
+    setMinimumSize(QSize(1, 1));
+    const int mx = DpiUtil::scalePx(widgetSizeDict["mainWidget x"].value<int>(), curDpi, 0);
+    const QSize target = dpiScaledSize(curDpi);
+    const bool useTargetSize = !isWindowMaximized() && !isSnappedToScreenEdge()
+            && target.isValid() && !target.isEmpty();
+    // 非最大化/贴边时最终窗口尺寸按 dpiScaledSize 校正；贴边/最大化保持系统
+    // 建议矩形尺寸，位置一律沿用系统建议矩形左上角（与原流程 Qt 平台层先应用
+    // 建议矩形、缩放链再调尺寸的位置行为一致）
+    const QSize finalSize = useTargetSize ? target : suggestedRect.size();
+    const int finalWindowWidth =
+            finalSize.width() > 0 ? finalSize.width() : width();
+    const int targetMainWidgetWidth =
+            isWindowMaximized() ? finalWindowWidth : qMax(finalWindowWidth - 2 * mx, 1);
+    const int targetMaxWidth = messageWidgetMaxWidthForWidth(targetMainWidgetWidth, curDpi);
+    const QList<MessageWidget *> widgets = messageWidgetList;
+    messageWidgetUpdateSize(curDpi, lastDpi, targetMaxWidth);
+    waitForAtomicDpiMessageRefresh(widgets, generation);
+    dpiMessageRefreshPreCompleted = true;
+    // 不拦截 WM_DPICHANGED：交回 Qt 平台层同步屏幕/DPI 状态并按建议矩形应用新
+    // 窗口几何；resizeEvent 缩放链执行到末尾时解除冻结并同步重绘（若平台层仅
+    // 移动窗口未派发 resizeEvent，则由下一轮事件循环兜底补做缩放链后解除冻结）
+    QTimer::singleShot(0, this, [this, generation]() {
+        if (isAtomicDpiRefresh && generation == atomicDpiRefreshGeneration)
+            finishAtomicDpiRefresh(generation);
+    });
+}
+
+void MainWindow::finishAtomicDpiRefresh(quint64 generation)
+{
+    if (!isAtomicDpiRefresh || generation != atomicDpiRefreshGeneration)
+        return;
+    if (isDpiChanged) {
+        // Qt 平台层未派发 resizeEvent（或尚未派发）：手动执行完整 DPI 缩放链。
+        // resize(target)/resizeEvent 末尾会递归回到本函数完成最终收尾
+        const QSize target = dpiScaledSize(curDpi);
+        if (!isWindowMaximized() && !isSnappedToScreenEdge() && target.isValid()
+            && !target.isEmpty() && target != size()) {
+            resize(target);
+        }
+        if (isAtomicDpiRefresh && isDpiChanged) {
+            QResizeEvent e(size(), size());
+            resizeEvent(&e);
+        }
+        if (!isAtomicDpiRefresh)
+            return;
+    }
+    dpiMessageRefreshPreCompleted = false;
+    // 布局激活通常排队执行；冻结解除前同步激活并重排 item，保证第一帧就是
+    // 新比例的最终布局（宽度/边距与 MessageWidget 新尺寸一致）
+    activateLayoutsRecursively(this);
+    messageWidgetItemRelayout();
+    const QSize minBase = widgetSizeDict["MainWindow minimumSize"].value<QSize>();
+    if (minBase.isValid())
+        setMinimumSize(DpiUtil::scaleSize(minBase, curDpi));
+    lastMessageWidthRefreshMaxWidth = messageWidgetMaxWidth();
+    setUpdatesEnabled(true);
+    // 同步重绘并刷出合成结果：若只 update()，窗口几何已被 Qt 平台层改到新尺寸，
+    // 而新画面要等下一轮 WM_PAINT 才提交，中间会短暂露出旧背景库内容（残影）
+    repaint();
+    isAtomicDpiRefresh = false;
+    qDebug() << "atomic dpi pre-refresh done newDpi" << qRound(curDpi) << "size" << size();
+    scheduleDpiSettleCheck();
+}
+
+void MainWindow::waitForAtomicDpiMessageRefresh(const QList<MessageWidget *> &widgets,
+                                                quint64 generation)
+{
+    QList<ThinkWidget *> thinkWidgets;
+    for (MessageWidget *messageWidget : widgets) {
+        if (!messageWidget || messageWidget->isRenderingAborted())
+            continue;
+        const QList<ThinkWidget *> children = messageWidget->findChildren<ThinkWidget *>();
+        for (ThinkWidget *w : children) {
+            if (w && !thinkWidgets.contains(w))
+                thinkWidgets.append(w);
+        }
+    }
+    if (thinkWidgets.isEmpty())
+        return;
+    QSet<ThinkWidget *> pending;
+    for (ThinkWidget *w : thinkWidgets)
+        pending.insert(w);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QEventLoop loop;
+    QTimer timeoutTimer;
+    timeoutTimer.setSingleShot(true);
+    timeoutTimer.setInterval(2000);
+    connect(&timeoutTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeoutTimer.start();
+    // 全部视口量测回调到齐后再等一小段时间：让逐项 onSizeFinished 引发的布局
+    // 与 Chromium 新画面提交完成，解除冻结时一次呈现最终画面
+    QTimer settleTimer;
+    settleTimer.setSingleShot(true);
+    settleTimer.setInterval(80);
+    connect(&settleTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QList<QMetaObject::Connection> connections;
+    auto markFinished = [&](ThinkWidget *widget) {
+        if (generation != atomicDpiRefreshGeneration)
+            return;
+        pending.remove(widget);
+        if (pending.isEmpty() && !settleTimer.isActive())
+            settleTimer.start();
+    };
+    for (ThinkWidget *w : thinkWidgets) {
+        connections.append(connect(w, &ThinkWidget::updateSizeFinished, this, markFinished));
+        connections.append(connect(w, &QObject::destroyed, this, [&, w]() {
+            markFinished(w);
+        }));
+    }
+    // 冻结期间窗口本就不可交互：排除用户输入事件，避免嵌套事件循环中
+    // 点击触发会话切换/重建导致等待目标控件被销毁
+    loop.exec(QEventLoop::ExcludeUserInputEvents);
+    for (const QMetaObject::Connection &c : connections)
+        disconnect(c);
+    qDebug() << "atomic dpi wait finished ms" << elapsed.elapsed() << "pending"
+             << pending.size() << "total" << thinkWidgets.size();
 }
 
 void MainWindow::scheduleMessageImmediateRefresh(qreal fromDpi, qreal toDpi)
