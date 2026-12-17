@@ -251,6 +251,18 @@ int main(int argc, char *argv[])
     //         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 
     qputenv("QT_ENABLE_HIGHDPI_SCALING", "0");
+    // 应用关闭 Qt 高 DPI 缩放、自行按 DPI 换算界面（窗口 DPR 恒为 1）。QtWebEngine
+    // 的 Chromium QtShim 会监听所有屏幕的 logicalDotsPerInchChanged 并按
+    // logicalDotsPerInch/96 计算各显示器缩放；调整非窗口所在屏缩放时 Chromium 会
+    // 认为显示器缩放配置变化并通知渲染进程重排，导致所有 WebEngine 页面重排。
+    // 固定 Chromium 设备缩放为 1（与窗口 DPR 一致），屏蔽该通知触发的页面重排
+    QByteArray chromiumFlags = qgetenv("QTWEBENGINE_CHROMIUM_FLAGS");
+    if (!chromiumFlags.contains("--force-device-scale-factor")) {
+        if (!chromiumFlags.isEmpty())
+            chromiumFlags.append(' ');
+        chromiumFlags.append("--force-device-scale-factor=1");
+        qputenv("QTWEBENGINE_CHROMIUM_FLAGS", chromiumFlags);
+    }
     // qputenv("QT_AUTO_SCREEN_SCALE_FACTOR", "0");
 
     // 诊断日志文件：设置 QT_CHAT_LOG_FILE 时输出到文件（详见 fileLogHandler）

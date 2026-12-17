@@ -27,6 +27,7 @@
 #  pragma comment(lib, "user32.lib")
 #  pragma comment(lib, "dwmapi.lib")
 #  pragma comment(lib, "gdi32.lib")
+#  pragma comment(lib, "shcore.lib")
 #endif
 
 #include <QtWidgets/QMainWindow>
@@ -145,6 +146,18 @@ private:
     void scheduleFrameStyleEnsure();
     // 诊断：鼠标在拉伸边缘/非拉伸区之间切换时打印一次当前命中区域与窗口样式
     void logHitTestRegion(const char *region);
+    // 判断 WM_DPICHANGED 是否属于“调整非窗口所在屏缩放比例”触发的系统伪通知：
+    // Windows 的窗口位置记忆会在调整其它屏缩放时向本窗口发送其它屏 DPI/旧位置
+    // 的建议矩形，合法 DPI 变化（窗口所在屏缩放/跨屏拖动）在消息到达时窗口所在
+    // 显示器 DPI 已等于 newDpi 且建议矩形仍在本窗口显示器内
+    bool isForeignDpiChange(HWND hwnd, int newDpi, const RECT *suggested) const;
+    // 吞掉伪 WM_DPICHANGED 后的状态复位：用 SWP_NOREDRAW 做 1px nudge 再恢复原位，
+    // 让系统把窗口内部 DPI 状态复位回当前显示器 DPI（同时吞掉嵌套的纠正消息），
+    // 并记录短暂拦截窗口，用于在 WM_WINDOWPOSCHANGING 中否决系统随后发起的跨屏强移
+    void suppressForeignDpiChange(HWND hwnd);
+    // 伪 DPI 变化防护状态：nudge 期间吞掉嵌套消息；nudge 后短暂否决跨屏强制移动
+    bool isDpiSyncNudging = false;
+    qint64 foreignDpiSuppressUntil = 0;
     void isItemShowFull(QWidget *widget);
     // 窗口是否贴住当前屏工作区边缘（Aero Snap 半屏/四分之一屏、贴边最大化）：
     // 此时窗口几何由系统布局决定，DPI 缩放链不得按比例 resize 覆盖
