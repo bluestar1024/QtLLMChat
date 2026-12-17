@@ -4,6 +4,10 @@
 #include <cmath>
 #include <cstring>
 
+#ifdef Q_OS_WIN
+#  include <shellscalingapi.h>
+#endif
+
 #include <QtWebEngineCore/QWebEngineProfile>
 #include <QtQuickWidgets/QQuickWidget>
 #include <QtWidgets/QApplication>
@@ -651,6 +655,66 @@ void MainWindow::logHitTestRegion(const char *region)
 #endif
 }
 
+#ifdef Q_OS_WIN
+static int effectiveMonitorDpi(HMONITOR hmon)
+{
+    if (!hmon)
+        return 0;
+    UINT dpiX = 0;
+    UINT dpiY = 0;
+    if (FAILED(GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)))
+        return 0;
+    return int(dpiX);
+}
+
+bool MainWindow::isForeignDpiChange(HWND hwnd, int newDpi, const RECT *suggested) const
+{
+    if (!hwnd || newDpi <= 0)
+        return false;
+    const HMONITOR hCur = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!hCur)
+        return false;
+    const int curMonDpi = effectiveMonitorDpi(hCur);
+    if (curMonDpi > 0 && curMonDpi != newDpi)
+        return true;
+    if (suggested) {
+        const HMONITOR hSuggested = MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
+        if (hSuggested && hSuggested != hCur)
+            return true;
+    }
+    return false;
+}
+
+void MainWindow::suppressForeignDpiChange(HWND hwnd)
+{
+    if (!hwnd) {
+        return;
+    }
+    foreignDpiSuppressUntil = qint64(GetTickCount64()) + 1500;
+    if (isMinimized() || isWindowMaximized() || isSnappedToScreenEdge()) {
+        return;
+    }
+    RECT rect = {};
+    if (!GetWindowRect(hwnd, &rect))
+        return;
+    const int w = rect.right - rect.left;
+    const int h = rect.bottom - rect.top;
+    if (w <= 0 || h <= 0)
+        return;
+    // 伪 WM_DPICHANGED 到达时系统已把窗口内部 DPI 置为被调整屏的 DPI；直接忽略会
+    // 留下窗口 DPI 与所在屏不一致（影响非客户区/子窗口/键位映射）。在窗口所在屏内
+    // 做一次 1px 无重绘移动再恢复，系统会检测到 DPI 不匹配并走纠正流程（嵌套的
+    // WM_GETDPISCALEDSIZE / WM_DPICHANGED 由 nativeEvent 吞掉，不通知 Qt），恢复后
+    // 窗口位置、尺寸与系统记录的 DPI 均回到原状
+    isDpiSyncNudging = true;
+    SetWindowPos(hwnd, nullptr, rect.left + 1, rect.top, w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    SetWindowPos(hwnd, nullptr, rect.left, rect.top, w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    isDpiSyncNudging = false;
+}
+#endif
+
 void MainWindow::showEvent(QShowEvent *event)
 {
     QMainWindow::showEvent(event);
@@ -825,6 +889,26 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
 
     MSG *msg = static_cast<MSG *>(message);
     HWND hwnd = msg->hwnd;
+
+    // 伪 DPI 变化的状态复位 nudge 期间：吞掉自身 SetWindowPos 触发的窗口位移与
+    // 嵌套 DPI 纠正消息，不让 Qt 感知（最终矩形与 Qt 原有几何一致），系统侧窗口
+    // DPI 状态得以复位回当前显示器
+    if (isDpiSyncNudging) {
+        switch (msg->message) {
+        case WM_GETDPISCALEDSIZE:
+            *result = TRUE;
+            return true;
+        case WM_DPICHANGED:
+        case WM_WINDOWPOSCHANGING:
+        case WM_WINDOWPOSCHANGED:
+        case WM_MOVE:
+        case WM_SIZE:
+            *result = 0;
+            return true;
+        default:
+            break;
+        }
+    }
 
     // 记录近期用户输入：唤醒/拓扑重算期间系统可能按记住的状态把普通窗口
     // 重新最大化（73.txt），无用户输入配合才能判定为系统误动作并撤销
@@ -1095,6 +1179,32 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
                      << "size" << QSize(wp->cx, wp->cy) << "flags"
                      << QString::number(wp->flags, 16);
         }
+        // 非窗口所在屏缩放期间系统还可能在伪 WM_DPICHANGED 之后另行按窗口位置记忆
+        // 强制把窗口搬到另一块屏的旧位置（或把最大化/贴边窗口恢复成记忆的普通
+        // 矩形）：短暂窗口内否决这类强制几何变化，保持窗口留在原屏原位置/状态；
+        // 带 SWP_NOMOVE/SWP_NOSIZE 或用户拖拽中的调整不受影响
+        if (wp && !isSizeMoveDrag && foreignDpiSuppressUntil > 0
+            && qint64(GetTickCount64()) <= foreignDpiSuppressUntil
+            && !(wp->flags & (SWP_NOMOVE | SWP_NOSIZE)) && wp->cx > 0 && wp->cy > 0) {
+            const RECT target = { wp->x, wp->y, wp->x + wp->cx, wp->y + wp->cy };
+            const HMONITOR hCur = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            const HMONITOR hTarget = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+            const bool crossMonitor = hCur && hTarget && hTarget != hCur;
+            RECT curRect = {};
+            GetWindowRect(hwnd, &curRect);
+            const bool changedRect = wp->x != curRect.left || wp->y != curRect.top
+                    || wp->cx != curRect.right - curRect.left
+                    || wp->cy != curRect.bottom - curRect.top;
+            const bool maximizeOrSnapRestore =
+                    (IsZoomed(hwnd) || isWindowMaximized() || isSnappedToScreenEdge())
+                    && changedRect;
+            if (crossMonitor || maximizeOrSnapRestore) {
+                qDebug() << "veto forced windowpos during foreign dpi suppress"
+                         << QPoint(wp->x, wp->y) << QSize(wp->cx, wp->cy)
+                         << (crossMonitor ? "cross-monitor" : "maximized/snapped");
+                wp->flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
+        }
         break;
     }
 
@@ -1330,6 +1440,20 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
     case WM_DPICHANGED: {
         const int newDpi = HIWORD(msg->wParam);
         const RECT *suggested = reinterpret_cast<const RECT *>(msg->lParam);
+        if (!isSizeMoveDrag && isForeignDpiChange(hwnd, newDpi, suggested)) {
+            // Windows 窗口位置记忆：调整非窗口所在屏缩放时会向本窗口发送其它屏
+            // DPI/旧位置的建议矩形（随后还可能另发窗口位移强移）。直接交给 Qt
+            // 会被 SetWindowPos 搬到该屏并走完整 DPI 缩放链；这里吞掉消息并复位
+            // 窗口内部 DPI 状态，窗口在屏幕上保持原位原尺寸、缩放链不触发
+            qDebug() << "foreign WM_DPICHANGED ignored newDpi" << newDpi << "curDpi" << curDpi
+                     << "suggested"
+                     << QRect(suggested ? suggested->left : 0, suggested ? suggested->top : 0,
+                              suggested ? suggested->right - suggested->left : 0,
+                              suggested ? suggested->bottom - suggested->top : 0);
+            suppressForeignDpiChange(hwnd);
+            *result = 0;
+            return true;
+        }
         if (suggested && newDpi > 0 && !isSizeMoveDrag && !isBuildingChatRecord
             && !isSwitchingChatRecord && !isAtomicDpiRefresh && isVisible()
             && !isMinimized() && newDpi != qRound(curDpi) && !messageWidgetList.isEmpty()) {
@@ -1908,6 +2032,19 @@ void MainWindow::onDpiChanged()
     // （curScreen 由 moveEvent 维护，在系统拓扑重算过渡期可能滞后）；窗口不在
     // 该屏时换算结果与 curDpi 相同，直接返回
     const QScreen *s = screen();
+    const QScreen *changed = qobject_cast<QScreen *>(sender());
+    if (changed && s && changed != s && !isSizeMoveDrag) {
+        // 非窗口所在屏缩放：系统可能按窗口位置记忆强制搬移窗口或恢复最大化/
+        // 贴边状态（部分场景不发 WM_DPICHANGED、直接发窗口位移），这里同样
+        // 开启短暂拦截窗口
+        const int changedDpi = qRound(changed->logicalDotsPerInch());
+        if (changedDpi > 0 && changedDpi != qRound(curDpi)) {
+            foreignDpiSuppressUntil =
+                    qMax(foreignDpiSuppressUntil, qint64(GetTickCount64()) + 1500);
+            qDebug() << "foreign screen dpi changed" << changed->name() << "dpi" << changedDpi
+                     << "curDpi" << curDpi << "arm windowpos suppress";
+        }
+    }
     const int dpi = s ? qRound(s->logicalDotsPerInch()) : 0;
     qDebug() << "onDpiChanged screenDpi" << dpi << "curDpi" << curDpi;
     if (dpi > 0 && dpi != qRound(curDpi))
