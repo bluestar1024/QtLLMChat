@@ -10,6 +10,9 @@ class CustomMenu : public QMenu
 public:
     explicit CustomMenu(QWidget *parent = nullptr);
     ~CustomMenu();
+
+protected:
+    bool event(QEvent *e) override;
 };
 
 #endif // CUSTOMMENU_H
