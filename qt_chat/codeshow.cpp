@@ -106,8 +106,7 @@ void CodeShow::setupUI()
 
     QHBoxLayout *topSubRightHLayout = new QHBoxLayout(topSubRightWidget);
     topSubRightHLayout->setAlignment(Qt::AlignRight);
-    topSubRightHLayout->setContentsMargins(
-            DpiUtil::scaleMargins(QMargins(0, 5, 0, 5), dpi));
+    topSubRightHLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(0, 5, 0, 5), dpi));
     topSubRightHLayout->setSpacing(DpiUtil::scalePx(5, dpi, 0));
     topSubRightHLayout->addWidget(toggleThemeButton);
     topSubRightHLayout->addWidget(wordWrapButton);
@@ -129,8 +128,7 @@ void CodeShow::setupUI()
         if (!self)
             return;
         self->setFixedSize(self->maxWidth,
-                           self->codeEdit->height() + self->topWidget->height()
-                                   + 2 * kBorderWidth);
+                           self->codeEdit->height() + self->topWidget->height() + 2 * kBorderWidth);
         emit self->setSizeFinished();
     });
     qDebug() << "CodeShow setupUI ing91" << this;
@@ -150,6 +148,8 @@ void CodeShow::setupUI()
 
 void CodeShow::paintEvent(QPaintEvent *event)
 {
+    Q_UNUSED(event)
+
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     QPen pen(borderColor);
@@ -210,8 +210,7 @@ void CodeShow::updateSize(qreal curDpi, qreal lastDpi, int newMaxWidth)
                                        (topHeight - label->height()) / 2);
     // 顶栏左右内边距与右侧按钮间距同样按新 DPI 换算
     if (QHBoxLayout *rightLayout = qobject_cast<QHBoxLayout *>(topSubRightWidget->layout())) {
-        rightLayout->setContentsMargins(
-                DpiUtil::scaleMargins(QMargins(0, 5, 0, 5), curDpi));
+        rightLayout->setContentsMargins(DpiUtil::scaleMargins(QMargins(0, 5, 0, 5), curDpi));
         rightLayout->setSpacing(DpiUtil::scalePx(5, curDpi, 0));
     }
     if (QHBoxLayout *topLayout = qobject_cast<QHBoxLayout *>(topWidget->layout()))

@@ -152,21 +152,7 @@ void ChatRecordsWidget::paintEvent(QPaintEvent *event)
     Q_UNUSED(event)
 
     QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing);
-
-    QPainterPath path;
-    path.setFillRule(Qt::WindingFill);
-    path.addRoundedRect(rect().x(), rect().y(), rect().width(), rect().height(), 16, 16);
-    path.addRect(rect().x(), rect().y(), 16, 16);
-    path.addRect(rect().width() - 16, rect().y(), 16, 16);
-    path.addRect(rect().width() - 16, rect().height() - 16, 16, 16);
-
-    QBrush brush(Qt::SolidPattern);
-    brush.setColor(QColor(208, 208, 208));
-
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(brush);
-    painter.drawPath(path.simplified());
+    painter.fillRect(rect(), QColor(208, 208, 208));
 }
 
 void ChatRecordsWidget::mouseMoveEvent(QMouseEvent *event)

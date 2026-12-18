@@ -151,7 +151,7 @@ void myMessageHandler(QtMsgType type, const QMessageLogContext &context, const Q
 // 写入指定文件并即时刷新。GUI 程序经管道重定向 stderr 时 CRT 会切换到全缓冲，
 // 进程被强制结束（拖拽测试后 kill）会丢失尾部日志；文件+fflush 保证日志完整 ----
 static FILE *g_logFile = nullptr;
-static void fileLogHandler(QtMsgType type, const QMessageLogContext &context, const QString &msg)
+static void fileLogHandler(QtMsgType type, const QMessageLogContext &, const QString &msg)
 {
     if (!g_logFile)
         return;
@@ -268,7 +268,7 @@ int main(int argc, char *argv[])
     // 诊断日志文件：设置 QT_CHAT_LOG_FILE 时输出到文件（详见 fileLogHandler）
     const QByteArray logFilePath = qgetenv("QT_CHAT_LOG_FILE");
     if (!logFilePath.isEmpty()) {
-        g_logFile = fopen(logFilePath.constData(), "w");
+        fopen_s(&g_logFile, logFilePath.constData(), "w");
         if (g_logFile)
             qInstallMessageHandler(fileLogHandler);
     }
